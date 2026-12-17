@@ -214,7 +214,7 @@ async function cmdRun() {
   const antes = engine.mounter.onUnexpectedExit;
   engine.mounter.onUnexpectedExit = (c) => { if (antes) antes(c); sair(1, 'The drive went away: exiting.'); };
   engine.onLoggedIn = () => {
-    engine.mount().then(() => gravarStatus(engine.state(), true)).catch((e) => sair(1, 'Could not mount: ' + e.message));
+    engine.mount().then(() => gravarStatus(engine.state(), true)).catch((e) => sair(1, 'Could not mount: ' + e.message + (/not empty|mount point/.test(e.message) ? '  (use: node cli.js run --mount-point <empty folder>)' : '')));
   };
   const ok = await engine.resume(); // waits for the network for as long as it takes
   if (!ok && !saindo) sair(2, 'Not signed in any more. Run: node cli.js login');
