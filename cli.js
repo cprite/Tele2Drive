@@ -21,6 +21,8 @@ Usage: node cli.js <command> [options]
   login --phone +441234...  Sign in with a phone number and the code Telegram sends
   run                       Connect, mount the drive and keep running (Ctrl+C unmounts and exits)
   status                    What the running "run" process is doing
+  put <drive path>          Upload standard input straight to Telegram as one file, no local copy:
+                              tar -c dir | zstd | node cli.js put /backups/dir.tar.zst
   speedtest                 Measure this computer's upload/download speed to Telegram (drive stopped)
   encrypt on                Encrypt every new upload with a password (AES-256, done on this computer)
   encrypt off               Stop encrypting new uploads (encrypted files still open)
@@ -63,6 +65,7 @@ function morrer(msg, code = 1) { console.error(msg); process.exit(code); }
 const dataDir = opt.data ? path.resolve(opt.data) : pastaPadrao();
 const arqStatus = path.join(dataDir, 'status.json');
 const arqPid = path.join(dataDir, 'headless.pid');
+const arqServidor = path.join(dataDir, 'server.json'); // port + token of the running drive, for `put` (private file)
 const arqRegistro = path.join(dataDir, 'registro.log');
 
 function registrar(line) {
@@ -211,7 +214,7 @@ async function cmdRun() {
     if (motivo) engine.log(motivo);
     const limite = setTimeout(() => process.exit(code || 1), 20000); limite.unref();
     try { await engine.shutdown(); } catch {}
-    try { fs.rmSync(arqPid, { force: true }); fs.rmSync(arqStatus, { force: true }); } catch {}
+    try { fs.rmSync(arqPid, { force: true }); fs.rmSync(arqStatus, { force: true }); fs.rmSync(arqServidor, { force: true }); } catch {}
     process.exit(code);
   };
   process.on('SIGINT', () => sair(0, 'Stopping (Ctrl+C): unmounting...'));
@@ -221,11 +224,50 @@ async function cmdRun() {
   // rclone died or the drive was unmounted from outside: leave, so the service manager starts us again
   const antes = engine.mounter.onUnexpectedExit;
   engine.mounter.onUnexpectedExit = (c) => { if (antes) antes(c); sair(1, 'The drive went away: exiting.'); };
+  engine.onServer = (s) => { try { fs.writeFileSync(arqServidor, JSON.stringify(s), { mode: 0o600 }); } catch {} };
   engine.onLoggedIn = () => {
     engine.mount().then(() => gravarStatus(engine.state(), true)).catch((e) => sair(1, 'Could not mount: ' + e.message + (/not empty|mount point/.test(e.message) ? '  (use: node cli.js run --mount-point <empty folder>)' : '')));
   };
   const ok = await engine.resume(); // waits for the network for as long as it takes
   if (!ok && !saindo) sair(2, 'Not signed in any more. Run: node cli.js login');
+}
+
+/**
+ * Streams stdin into the running drive's own server, which forwards it to Telegram as it arrives:
+ * nothing is spooled to disk (a copy through the mounted folder is). Files over 1.9 GB are split as usual.
+ */
+async function cmdPut() {
+  const http = require('http');
+  let destino = pos[1];
+  if (!destino) morrer('Usage: <something> | node cli.js put /folder/name');
+  if (process.stdin.isTTY) morrer('put reads the file from standard input: pipe something into it.');
+  if (!pidRodando()) morrer('The drive is not running. Start it first: node cli.js run');
+  let srv;
+  try { srv = JSON.parse(fs.readFileSync(arqServidor, 'utf8')); } catch { morrer('Cannot find the running drive (no server.json in the data folder).'); }
+  destino = '/' + destino.split('/').filter(Boolean).join('/');
+  const url = (p) => p.split('/').map(encodeURIComponent).join('/');
+  const pedir = (method, p, corpo) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: srv.port, method, path: url(p), headers: { Authorization: `Bearer ${srv.token}` } }, (res) => {
+      let t = ''; res.on('data', (d) => { t += d; }); res.on('end', () => resolve({ status: res.statusCode, texto: t }));
+    });
+    req.on('error', reject);
+    if (corpo) corpo.pipe(req); else req.end();
+  });
+  // folders first: a new top-level folder is a new private channel, and only MKCOL creates it
+  const partes = destino.split('/').filter(Boolean);
+  for (let i = 1; i < partes.length; i++) {
+    const r = await pedir('MKCOL', '/' + partes.slice(0, i).join('/'));
+    if (![201, 405].includes(r.status)) morrer(`Could not create the folder /${partes.slice(0, i).join('/')} (HTTP ${r.status} ${r.texto})`);
+  }
+  let bytes = 0; const t0 = Date.now();
+  process.stdin.on('data', (d) => { bytes += d.length; });
+  const aviso = setInterval(() => process.stderr.write(`  ${(bytes / 1073741824).toFixed(2)} GB sent (${(bytes / 1048576 / ((Date.now() - t0) / 1000)).toFixed(2)} MB/s)\n`), 60000);
+  aviso.unref();
+  const r = await pedir('PUT', destino, process.stdin);
+  clearInterval(aviso);
+  if (![201, 204].includes(r.status)) morrer(`Upload failed (HTTP ${r.status}): ${r.texto || 'see the drive log'}`);
+  const seg = (Date.now() - t0) / 1000;
+  console.log(`${destino}: ${bytes} bytes in ${Math.round(seg)} s (${(bytes / 1048576 / Math.max(seg, 0.1)).toFixed(2)} MB/s)`);
 }
 
 function cmdStatus() {
@@ -452,7 +494,7 @@ WantedBy=default.target
 (async () => {
   const cmd = pos[0];
   if (!cmd || cmd === 'help' || opt.help) { console.log(AJUDA); return; }
-  const cmds = { key: cmdKey, login: cmdLogin, run: cmdRun, status: cmdStatus, speedtest: cmdSpeedtest, encrypt: cmdEncrypt, unlock: cmdUnlock, logout: cmdLogout, service: cmdService };
+  const cmds = { key: cmdKey, login: cmdLogin, run: cmdRun, put: cmdPut, status: cmdStatus, speedtest: cmdSpeedtest, encrypt: cmdEncrypt, unlock: cmdUnlock, logout: cmdLogout, service: cmdService };
   if (!cmds[cmd]) morrer(`Unknown command "${cmd}".\n\n${AJUDA}`);
   await cmds[cmd]();
   if (cmd !== 'run') process.exit(0);

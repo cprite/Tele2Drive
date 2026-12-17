@@ -89,6 +89,19 @@ const cli = (dir, ...args) => { const r = spawnSync(process.execPath, [CLI, ...a
   assert.strictEqual(s.stats.files, 1);
   console.log('OK: files written to the mounted folder are stored');
 
+  // put: stdin straight to the drive, new top-level folder included
+  const fluxo = require('crypto').randomBytes(3 * 1024 * 1024 + 7);
+  let rp = spawnSync(process.execPath, [CLI, 'put', 'Fluxo/dump.bin', '--data', d3], { input: fluxo, encoding: 'buffer' });
+  assert.strictEqual(rp.status, 0, String(rp.stderr) + String(rp.stdout));
+  assert.ok(/\/Fluxo\/dump\.bin: 3145735 bytes/.test(String(rp.stdout)));
+  let lido = null; // the mounted folder caches listings for 10 s
+  for (let i = 0; i < 40 && !lido; i++) { lido = await fsp.readFile(path.join(mnt, 'Fluxo', 'dump.bin')).catch(() => null); if (!lido) await sleep(500); }
+  assert.ok(lido && lido.equals(fluxo), 'what was piped in is what the drive holds');
+  assert.strictEqual(fs.statSync(path.join(d3, 'server.json')).mode & 0o077, 0, 'the server token file is private');
+  rp = spawnSync(process.execPath, [CLI, 'put', '/x.bin', '--data', d2], { input: 'x', encoding: 'utf8' });
+  assert.strictEqual(rp.status, 1); assert.ok(/not running/.test(rp.stderr));
+  console.log('OK: put streams standard input into the drive');
+
   r = cli(d3, 'run');
   assert.strictEqual(r.code, 1); assert.ok(/is running \(pid/.test(r.out), 'second run on the same data folder is refused');
   r = cli(d3, 'logout');

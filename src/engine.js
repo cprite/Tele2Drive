@@ -620,6 +620,7 @@ class Engine {
     });
     await this.server.listen(0);
     this.log('Local server ready on port', this.server.port);
+    if (this.onServer) this.onServer({ port: this.server.port, token: this.token });
   }
 
   async mount(letter) {
