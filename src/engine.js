@@ -250,7 +250,7 @@ class Engine {
       const r = await this.tg.qrLogin(async (url, expires) => {
         if (cancel.cancelled) return;
         const dataUrl = await QRCode.toDataURL(url, { margin: 1, width: 320, color: { dark: '#04121a', light: '#ffffff' } });
-        this.qr = { dataUrl, expires };
+        this.qr = { dataUrl, expires, url }; // url: the headless mode draws the code in the terminal
         this._emit();
       }, cancel);
       this.qr = null;

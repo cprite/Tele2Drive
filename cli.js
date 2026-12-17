@@ -1,0 +1,330 @@
+#!/usr/bin/env node
+'use strict';
+// Tele2Drive without a window: sign in from the terminal, mount the drive, run as a service.
+// Uses the same engine as the desktop app (src/engine.js) and plain Node: no Electron, no display.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const readline = require('readline');
+const QRCode = require('qrcode');
+const { Engine } = require('./src/engine');
+const { validarChave } = require('./src/telegram');
+const { ConfigStore, pastaPadrao } = require('./src/config-store');
+const { localizarRclone, pontoPadrao, expandir, IS_WIN, IS_MAC, IS_LINUX } = require('./src/mount');
+
+const AJUDA = `Tele2Drive headless mode
+
+Usage: node cli.js <command> [options]
+
+  key <api_id> <api_hash>   Save your Telegram app key (my.telegram.org -> API development tools)
+  login                     Sign in by scanning a QR code with the Telegram app on your phone
+  login --phone +441234...  Sign in with a phone number and the code Telegram sends
+  run                       Connect, mount the drive and keep running (Ctrl+C unmounts and exits)
+  status                    What the running "run" process is doing
+  unlock                    Enter the encryption password (accounts that use encrypted files)
+  logout                    End the Telegram session on this computer
+  service install           Start "run" at boot (systemd user unit on Linux, LaunchAgent on macOS)
+  service uninstall         Remove it
+
+Options for "run" (remembered for next time):
+  --mount-point <folder>    Where the drive appears (default ${IS_WIN ? 'T' : '~/Tele2Drive'})
+  --mode direct|cache       direct: upload while copying, nothing kept on disk (default)
+                            cache:  copy finishes fast, upload continues in the background
+  --cache-size <GB>         Limit of the upload cache in "cache" mode (default 10)
+  --cache-dir <folder>      Where caches live (default: the data folder)
+
+Everywhere:
+  --data <folder>           Data folder (default ${pastaPadrao()}; or TELE2DRIVE_DATA)
+  --no-check                key: do not ask Telegram whether the key is valid
+  --json                    status: machine-readable output
+`;
+
+// ---------- arguments
+const argv = process.argv.slice(2);
+const pos = [], opt = {};
+const COM_VALOR = new Set(['data', 'mount-point', 'mode', 'cache-size', 'cache-dir', 'phone']);
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (!a.startsWith('--')) { pos.push(a); continue; }
+  const [k, v] = a.slice(2).split(/=(.*)/s);
+  if (COM_VALOR.has(k)) { opt[k] = v !== undefined ? v : argv[++i]; if (opt[k] === undefined) morrer(`--${k} needs a value.`); }
+  else opt[k] = true;
+}
+function morrer(msg, code = 1) { console.error(msg); process.exit(code); }
+
+const dataDir = opt.data ? path.resolve(opt.data) : pastaPadrao();
+const arqStatus = path.join(dataDir, 'status.json');
+const arqPid = path.join(dataDir, 'headless.pid');
+const arqRegistro = path.join(dataDir, 'registro.log');
+
+function registrar(line) {
+  try { if (fs.statSync(arqRegistro).size > 1024 * 1024) fs.renameSync(arqRegistro, arqRegistro + '.1'); } catch {}
+  try { fs.appendFileSync(arqRegistro, line + os.EOL); } catch {}
+}
+
+/** pid of a live "run" process using this data folder, or 0. */
+function pidRodando() {
+  try {
+    const pid = Number(fs.readFileSync(arqPid, 'utf8').trim());
+    if (pid && pid !== process.pid) { process.kill(pid, 0); return pid; }
+  } catch (e) { if (e.code === 'EPERM') return -1; }
+  return 0;
+}
+function exigirParado(oQue) {
+  const pid = pidRodando();
+  if (pid) morrer(`Tele2Drive is running (pid ${pid}) with this data folder. Stop it before ${oQue}.`);
+}
+
+function criarEngine({ silencioso, onState } = {}) {
+  const store = new ConfigStore(dataDir);
+  const config = store.load();
+  const perdidos = Object.keys(store.ilegiveis);
+  const engine = new Engine({
+    dataDir,
+    rclonePath: localizarRclone(path.join(__dirname, 'vendor')),
+    config,
+    saveConfig: (c) => store.save(c),
+    log: (line) => { registrar(line); if (!silencioso) console.log(line); },
+    onState: onState || (() => {}),
+  });
+  return { engine, config, store, perdidos };
+}
+
+// ---------- terminal input
+function perguntar(texto, { oculto } = {}) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+    if (oculto) rl._writeToOutput = (s) => { if (s.includes(texto)) rl.output.write(texto); }; // do not echo the password
+    let respondeu = false;
+    rl.question(texto, (r) => { respondeu = true; rl.close(); if (oculto) process.stdout.write('\n'); resolve(r.trim()); });
+    rl.on('close', () => { if (!respondeu) morrer('\nInput closed before an answer: nothing was changed.'); });
+    rl.on('SIGINT', () => { rl.close(); process.stdout.write('\n'); process.exit(130); });
+  });
+}
+
+const traduz = (e) => {
+  const m = (e && (e.errorMessage || e.message)) || String(e);
+  const map = {
+    PHONE_NUMBER_INVALID: 'Invalid phone number. Include the country code, e.g. +1 555 000 0000',
+    PHONE_CODE_INVALID: 'Wrong code.',
+    PHONE_CODE_EXPIRED: 'The code expired. Run login again.',
+    PASSWORD_HASH_INVALID: 'Wrong two-step verification password.',
+    API_ID_INVALID: 'This Telegram app key is not valid. Check the api_id and api_hash.',
+    FLOOD_WAIT: 'Too many attempts. Wait a few minutes.',
+    PHONE_NUMBER_BANNED: 'This number is banned by Telegram.',
+  };
+  for (const k of Object.keys(map)) if (m.includes(k)) return map[k];
+  return m;
+};
+
+// ---------- commands
+async function cmdKey() {
+  const [id, hash] = pos.slice(1);
+  if (!id || !hash) morrer('Usage: node cli.js key <api_id> <api_hash>');
+  exigirParado('changing the app key');
+  if (!opt['no-check']) { process.stdout.write('Checking the key with Telegram... '); await validarChave(id, hash); console.log('ok'); }
+  const { engine } = criarEngine({ silencioso: true });
+  await engine.setApiKey(id, hash);
+  console.log(`App key saved (api_id ${String(id).trim()}). Next: node cli.js login`);
+}
+
+async function senhaDuasEtapas(engine) {
+  for (let i = 0; i < 3; i++) {
+    const pw = await perguntar('Two-step verification password: ', { oculto: true });
+    try { await engine.checkPassword(pw); return; }
+    catch (e) { if (!/PASSWORD_HASH_INVALID/.test(e.errorMessage || e.message || '') || i === 2) throw e; console.log('Wrong password, try again.'); }
+  }
+}
+
+async function cmdLogin() {
+  exigirParado('signing in again');
+  let ultimoQr = '';
+  const { engine } = criarEngine({
+    silencioso: true,
+    onState: (s) => {
+      if (!s.qr || !s.qr.url || s.qr.url === ultimoQr) return;
+      ultimoQr = s.qr.url;
+      QRCode.toString(s.qr.url, { type: 'terminal', small: true }).then((txt) => {
+        console.log('\nOn your phone: Telegram > Settings > Devices > Link Desktop Device, then scan:\n');
+        console.log(txt);
+        console.log('(the code renews by itself every ~30 s; Ctrl+C cancels)');
+      }).catch(() => {});
+    },
+  });
+  if (!engine._api()) morrer('No Telegram app key yet. Run first: node cli.js key <api_id> <api_hash>');
+  if (opt.phone) {
+    const r = await engine.sendCode(opt.phone);
+    console.log(r.viaApp ? 'Telegram sent a code to your Telegram app.' : 'Telegram sent a code by SMS.');
+    const r2 = await engine.signIn(await perguntar('Code: '));
+    if (r2.needPassword) await senhaDuasEtapas(engine);
+  } else {
+    if (!process.stdout.isTTY) morrer('QR login needs a terminal. Use: node cli.js login --phone +<number>');
+    const r = await engine.startQr();
+    if (r && r.cancelled) morrer('Cancelled.');
+    if (r && r.needPassword) await senhaDuasEtapas(engine);
+  }
+  const st = engine.state();
+  console.log(`\nSigned in as ${(st.user && (st.user.name || st.user.phone)) || '?'}. Channel: ${st.channel ? st.channel.title : '?'}. ${st.stats.files} file(s) in the index.`);
+  if (st.cifra && st.cifra.precisaSenha) console.log('This account has encrypted files: run "node cli.js unlock" to open them here.');
+  await engine.shutdown();
+  console.log('Next: node cli.js run');
+}
+
+async function cmdRun() {
+  exigirParado('starting another one');
+  let ultimoStatus = 0, pendente = null;
+  const gravarStatus = (s, agora) => {
+    const escrever = () => {
+      ultimoStatus = Date.now(); pendente = null;
+      const out = { pid: process.pid, atualizado: new Date().toISOString(), status: s.status, semRede: s.semRede, user: s.user, channel: s.channel, mounted: s.mounted, modoEnvio: s.modoEnvio, stats: s.stats, activity: s.activity, cifra: s.cifra, rclone: s.rclone, fuse: s.fuse };
+      try { fs.writeFileSync(arqStatus + '.tmp', JSON.stringify(out)); fs.renameSync(arqStatus + '.tmp', arqStatus); } catch {}
+    };
+    clearTimeout(pendente);
+    if (agora || Date.now() - ultimoStatus > 2000) escrever(); else pendente = setTimeout(escrever, 2000);
+  };
+  const { engine, config, store, perdidos } = criarEngine({ onState: (s) => gravarStatus(s) });
+  if (perdidos.length) console.error(`Note: ${perdidos.join(', ')} was saved in the system keyring by the desktop app and cannot be read here.`);
+
+  // options given on the command line are remembered
+  if (opt['mount-point']) config.mountPoint = IS_WIN ? undefined : expandir(opt['mount-point']);
+  if (opt['mount-point'] && IS_WIN) config.letter = String(opt['mount-point']).replace(/[^A-Za-z]/g, '').toUpperCase().slice(0, 1) || 'T';
+  if (opt.mode && !['direct', 'cache'].includes(opt.mode)) morrer('--mode must be "direct" or "cache".');
+  if (opt['cache-size']) engine.setCacheSize(opt['cache-size']);
+  if (opt.mode || opt['cache-dir']) engine.setOpcoesCache({ modoEnvio: opt.mode ? (opt.mode === 'cache' ? 'cache' : 'direto') : undefined, pastaCache: opt['cache-dir'] ? path.resolve(opt['cache-dir']) : undefined });
+  store.save(config);
+
+  if (!engine._api()) morrer('No Telegram app key yet. Run: node cli.js key <api_id> <api_hash>, then node cli.js login');
+  if (!config.session) morrer('Not signed in. Run: node cli.js login');
+
+  fs.writeFileSync(arqPid, String(process.pid));
+  let saindo = false;
+  const sair = async (code, motivo) => {
+    if (saindo) return; saindo = true;
+    if (motivo) engine.log(motivo);
+    const limite = setTimeout(() => process.exit(code || 1), 20000); limite.unref();
+    try { await engine.shutdown(); } catch {}
+    try { fs.rmSync(arqPid, { force: true }); fs.rmSync(arqStatus, { force: true }); } catch {}
+    process.exit(code);
+  };
+  process.on('SIGINT', () => sair(0, 'Stopping (Ctrl+C): unmounting...'));
+  process.on('SIGTERM', () => sair(0, 'Stopping: unmounting...'));
+  process.on('SIGHUP', () => sair(0, 'Terminal closed: unmounting...'));
+
+  // rclone died or the drive was unmounted from outside: leave, so the service manager starts us again
+  const antes = engine.mounter.onUnexpectedExit;
+  engine.mounter.onUnexpectedExit = (c) => { if (antes) antes(c); sair(1, 'The drive went away: exiting.'); };
+  engine.onLoggedIn = () => {
+    engine.mount().then(() => gravarStatus(engine.state(), true)).catch((e) => sair(1, 'Could not mount: ' + e.message));
+  };
+  const ok = await engine.resume(); // waits for the network for as long as it takes
+  if (!ok && !saindo) sair(2, 'Not signed in any more. Run: node cli.js login');
+}
+
+function cmdStatus() {
+  const pid = pidRodando();
+  let s = null;
+  try { s = JSON.parse(fs.readFileSync(arqStatus, 'utf8')); } catch {}
+  if (!pid || !s) {
+    const cfg = new ConfigStore(dataDir).load();
+    const out = { running: false, signedIn: !!cfg.session, appKey: !!(cfg.apiId && cfg.apiHash), mountPoint: IS_WIN ? `${cfg.letter || 'T'}:` : (cfg.mountPoint || pontoPadrao()), dataDir };
+    if (opt.json) console.log(JSON.stringify(out));
+    else console.log(`Not running.\n  app key:     ${out.appKey ? 'saved' : 'missing (node cli.js key ...)'}\n  signed in:   ${out.signedIn ? 'yes' : 'no (node cli.js login)'}\n  mount point: ${out.mountPoint}\n  data folder: ${dataDir}`);
+    process.exit(3);
+  }
+  if (opt.json) { console.log(JSON.stringify({ running: true, ...s })); return; }
+  const gb = (n) => (n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : (n / 1048576).toFixed(1) + ' MB');
+  const nomes = { reconectando: s.semRede ? 'waiting for the network' : 'connecting', conectado: 'connected, not mounted', montado: 'mounted', desconectado: 'signed out' };
+  console.log(`Running (pid ${s.pid}) — ${nomes[s.status] || s.status}`);
+  if (s.user) console.log(`  account:     ${s.user.name || s.user.phone || '?'}`);
+  if (s.mounted) console.log(`  drive:       ${s.mounted.path} (${s.mounted.via}, ${s.modoEnvio === 'cache' ? 'disk cache' : 'direct upload'})`);
+  if (s.stats) console.log(`  contents:    ${s.stats.files} file(s), ${s.stats.dirs} folder(s), ${gb(s.stats.bytes)}`);
+  if (s.cifra && s.cifra.precisaSenha) console.log('  encryption:  password needed (node cli.js unlock)');
+  for (const a of s.activity || []) console.log(`  ${a.type === 'enviando' ? 'uploading  ' : 'downloading'}  ${a.name}  ${a.total ? Math.floor((a.done / a.total) * 100) + '%' : gb(a.done)}`);
+  console.log(`  updated:     ${s.atualizado}`);
+}
+
+async function cmdUnlock() {
+  exigirParado('entering the encryption password');
+  const { engine, config } = criarEngine({ silencioso: true });
+  if (!config.session) morrer('Not signed in. Run: node cli.js login');
+  if (!(await engine.resume())) morrer('Could not sign in with the saved login. Run: node cli.js login');
+  try {
+    if (!engine.index.meta.cifra) { console.log('This account has no encrypted files.'); return; }
+    engine.desbloquearCifra(await perguntar('Encryption password: ', { oculto: true }));
+    console.log('Password accepted: encrypted files open on this computer now.');
+  } finally { await engine.shutdown(); }
+}
+
+async function cmdLogout() {
+  exigirParado('signing out');
+  const { engine, config } = criarEngine({ silencioso: true });
+  if (!config.session) { console.log('Already signed out.'); return; }
+  engine.onLoggedIn = null;
+  await Promise.race([engine.resume(), new Promise((r) => setTimeout(r, 30000))]);
+  engine.pararReconexao();
+  await engine.logout();
+  console.log('Signed out. The files stay in your Telegram channel.');
+}
+
+function cmdService() {
+  const acao = pos[1];
+  if (!['install', 'uninstall'].includes(acao)) morrer('Usage: node cli.js service install|uninstall');
+  const node = process.execPath, script = path.resolve(__filename);
+  const extra = opt.data ? ['--data', dataDir] : [];
+  if (IS_LINUX) {
+    const unit = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'systemd', 'user', 'tele2drive.service');
+    if (acao === 'uninstall') {
+      fs.rmSync(unit, { force: true });
+      console.log(`Removed ${unit}\nIf it was enabled, finish with:\n  systemctl --user disable --now tele2drive.service\n  systemctl --user daemon-reload`);
+      return;
+    }
+    const q = (x) => (/[\s"\\$]/.test(x) ? `"${x.replace(/(["\\$])/g, '\\$1')}"` : x);
+    fs.mkdirSync(path.dirname(unit), { recursive: true });
+    fs.writeFileSync(unit, `[Unit]
+Description=Tele2Drive (Telegram as a drive)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=${[node, script, 'run', ...extra].map(q).join(' ')}
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
+`);
+    console.log(`Wrote ${unit}\nTurn it on with:\n  systemctl --user daemon-reload\n  systemctl --user enable --now tele2drive.service\nTo start at boot without logging in:\n  sudo loginctl enable-linger ${os.userInfo().username}\nLogs: journalctl --user -u tele2drive -f`);
+  } else if (IS_MAC) {
+    const plist = path.join(os.homedir(), 'Library', 'LaunchAgents', 'com.dimzfrantic.tele2drive.plist');
+    if (acao === 'uninstall') {
+      console.log(`If it is loaded, first run:\n  launchctl unload ${plist}`);
+      fs.rmSync(plist, { force: true });
+      console.log(`Removed ${plist}`);
+      return;
+    }
+    const x = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    fs.mkdirSync(path.dirname(plist), { recursive: true });
+    fs.writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.dimzfrantic.tele2drive</string>
+  <key>ProgramArguments</key><array>${[node, script, 'run', ...extra].map((a) => `<string>${x(a)}</string>`).join('')}</array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>StandardOutPath</key><string>${x(path.join(dataDir, 'headless.out.log'))}</string>
+  <key>StandardErrorPath</key><string>${x(path.join(dataDir, 'headless.out.log'))}</string>
+</dict></plist>
+`);
+    console.log(`Wrote ${plist}\nTurn it on with:\n  launchctl load ${plist}`);
+  } else morrer('On Windows use Task Scheduler to run:  node cli.js run');
+}
+
+(async () => {
+  const cmd = pos[0];
+  if (!cmd || cmd === 'help' || opt.help) { console.log(AJUDA); return; }
+  const cmds = { key: cmdKey, login: cmdLogin, run: cmdRun, status: cmdStatus, unlock: cmdUnlock, logout: cmdLogout, service: cmdService };
+  if (!cmds[cmd]) morrer(`Unknown command "${cmd}".\n\n${AJUDA}`);
+  await cmds[cmd]();
+  if (cmd !== 'run') process.exit(0);
+})().catch((e) => morrer('Error: ' + traduz(e)));

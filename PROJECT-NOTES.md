@@ -183,3 +183,16 @@ Windows-shell part elsewhere.
 
 Verified on Linux arm64 (Raspberry Pi OS, rclone 1.76.1, fuse3). **The macOS path has not been run
 on a Mac yet.**
+
+### Headless mode
+
+`cli.js` drives `src/engine.js` without Electron: `key`, `login` (QR drawn in the terminal or phone
+code), `run`, `status`, `unlock`, `logout`, `service install|uninstall`. `src/config-store.js` reads
+and writes the same `config.json` as `main.js`, always with the local-key scheme (`l1:`); values
+Electron stored in the system keyring are left untouched. `run` writes `status.json` and
+`headless.pid` in the data folder (that is what `status` reads) and exits non-zero when rclone dies,
+so systemd/launchd restart it. The engine's `qr` state now also carries the raw login `url`.
+
+`test/test-cli.js` runs the real `run` (server, mount, status, SIGTERM) with
+`test/fake-telegram-preload.js` standing in for Telegram. The login against real Telegram has not
+been exercised by a test.

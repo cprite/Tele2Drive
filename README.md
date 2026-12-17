@@ -82,6 +82,36 @@ Differences from Windows:
   desktop shows tray icons.
 - The macOS build is unsigned: the first launch needs right-click → Open.
 
+## Headless mode (no window)
+
+For servers, a Raspberry Pi over SSH, or anyone who does not want the window: `cli.js` runs the same
+engine with plain Node. No Electron and no display are needed.
+
+```bash
+npm install && npm run fetch-rclone          # once
+node cli.js key <api_id> <api_hash>          # your app key from my.telegram.org
+node cli.js login                            # QR code in the terminal (or: login --phone +44...)
+node cli.js run                              # mounts ~/Tele2Drive and stays running; Ctrl+C unmounts
+```
+
+In another terminal, `node cli.js status` shows the account, the mount and running transfers
+(`--json` for scripts). `node cli.js run --mount-point /mnt/tg --mode cache` changes where and how
+it mounts, and remembers it.
+
+To start at boot: `node cli.js service install` writes a systemd user unit (Linux) or a LaunchAgent
+(macOS) and prints the command that turns it on.
+
+Good to know:
+
+- It shares the data folder with `npm start` (`~/.config/tele2drive/dados` on Linux), so one login
+  serves both, but do not run the two at the same time. A packaged desktop build keeps its data
+  elsewhere; point at it with `--data <folder>`.
+- The login is encrypted with a key file next to it (`chave-local.bin`, readable only by you):
+  without a desktop session there is no keyring to use. A login the desktop app stored in the
+  system keyring cannot be read here; sign in again with `cli.js login`.
+- Importing existing chats (the Sync screen) is only in the desktop app for now. Folder channels,
+  multi-computer sync and encryption (`cli.js unlock`) work.
+
 ## Download
 
 | File | What it is |
