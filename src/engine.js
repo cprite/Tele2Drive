@@ -614,7 +614,8 @@ class Engine {
     const r = await this.mounter.mount({ letter: IS_WIN ? (this.config.letter || 'T') : (this.config.mountPoint || pontoPadrao()), port: this.server.port, token: this.token, label: 'Tele2Drive', cacheSizeGB: this.config.cacheSizeGB, comCache: this.config.modoEnvio === 'cache' });
     this.status = 'montado';
     if (r.mode === 'rclone' && this.config.miniaturas !== false) this.miniaturas.iniciar();
-    this._limparDisco(r.mode === 'rclone' && this.config.modoEnvio === 'cache');
+    // NFS mode (macOS without FUSE) always runs with the disk cache, whatever the option says
+    this._limparDisco(r.mode === 'rclone' && (this.config.modoEnvio === 'cache' || r.via === 'nfs'));
     this.log(IS_WIN ? `Drive ${r.letter}: mounted (${r.mode === 'rclone' ? 'full mode' : 'native mode'}).` : `Drive mounted at ${r.path} (${r.via}).`);
     this._emit();
     return this.state();
