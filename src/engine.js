@@ -97,6 +97,8 @@ class Engine {
       dataDir: this.dataDir,
       sync: this._syncInfo(),
       previas: this.tg && this.tg.previas ? this.tg.previas.info() : null,
+      // Telegram speed limit on uploads (accounts without Premium): { desde, ultimo, esperas } while it lasts
+      limiteEnvio: this.tg && this.tg.limite && Date.now() - this.tg.limite.ultimo < 5 * 60 * 1000 ? { ...this.tg.limite } : null,
       miniaturas: { ...this.miniaturas.info(), ligado: this.config.miniaturas !== false },
     };
   }

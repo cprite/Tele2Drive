@@ -20,6 +20,8 @@ const PARALLEL = 4;
 const UP_PARTE = 512 * 1024;            // tamanho de cada pedaço enviado (máximo do Telegram)
 const UP_GRANDE = 10 * 1024 * 1024;     // acima disso o Telegram exige o envio "grande"
 const UP_PARALELO = 6;                  // pedaços enviados ao mesmo tempo
+const UP_PARALELO_LIMITADO = 2;         // ...while Telegram is speed-limiting the account
+const LIMITE_ESQUECE = 10 * 60 * 1000;  // no wait requested for this long = the limit is considered over
 
 /** Onde ficam os recursos (ícones) de um .exe/.dll: lê o cabeçalho PE do 1º trecho. */
 function regiaoIconesPE(buf) {
@@ -220,6 +222,9 @@ class TelegramStorage {
    * em pedaços de 512 KB. 'tamanho' (se conhecido) evita guardar nada; sem ele, guarda até 10 MB na memória.
    * Retorna {escrever(buf), concluir(caption) -> {msgId, size, cx?}, cancelar()}.
    */
+  /** Did Telegram ask an upload to slow down in the last minute? */
+  limitado() { return !!this.limite && Date.now() - this.limite.ultimo < 60 * 1000; }
+
   novoEnvio({ nome, tamanho, ref, cifrar, onProgress }) {
     const tg = this;
     const fileId = bigInt.randBetween(bigInt(1), bigInt('9223372036854775807'));
@@ -246,8 +251,13 @@ class TelegramStorage {
           } catch (e) {
             if (e.seconds) {
               // Telegram's rate limit (FLOOD_WAIT): it used to be silent, which made slow uploads a mystery
+              // On upload parts this is FLOOD_PREMIUM_WAIT_X: Telegram caps the upload speed of accounts without
+              // Premium once they have sent a lot, and tells the client to repeat the part X seconds later.
               tg.esperas = (tg.esperas || 0) + 1; tg.esperaSeg = (tg.esperaSeg || 0) + Math.min(e.seconds, 60);
-              if (!avisouEspera && tg.log) { avisouEspera = true; tg.log(`Telegram is rate-limiting uploads (asked to wait ${e.seconds}s) while sending ${nome}.`); }
+              const agora = Date.now();
+              if (!tg.limite || agora - tg.limite.ultimo > LIMITE_ESQUECE) tg.limite = { desde: agora, ultimo: agora, esperas: 0 };
+              tg.limite.ultimo = agora; tg.limite.esperas++;
+              if (!avisouEspera && tg.log) { avisouEspera = true; tg.log(`Telegram is limiting this account's upload speed (told to wait ${e.seconds}s per piece) while sending ${nome}. Uploads continue, slowly.`); }
               await new Promise((r) => setTimeout(r, Math.min(e.seconds, 60) * 1000)); continue;
             }
             if (t < 8) { await new Promise((r) => setTimeout(r, 1000 * (t + 1))); continue; }
@@ -279,7 +289,8 @@ class TelegramStorage {
         return pendTam > UP_PARTE; // sem tamanho: o último pedaço fica para concluir()
       };
       while (pronto()) {
-        while (voando.size >= UP_PARALELO) await Promise.race(voando).catch(() => {});
+        // while Telegram is limiting us, extra parallel pieces are only rejected and sent again: keep two
+        while (voando.size >= (tg.limitado() ? UP_PARALELO_LIMITADO : UP_PARALELO)) await Promise.race(voando).catch(() => {});
         if (erro) throw erro;
         mandar(idx++, juntar(Math.min(UP_PARTE, pendTam)), totalConhecido);
       }

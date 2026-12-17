@@ -184,7 +184,7 @@ async function cmdRun() {
   const gravarStatus = (s, agora) => {
     const escrever = () => {
       ultimoStatus = Date.now(); pendente = null;
-      const out = { pid: process.pid, atualizado: new Date().toISOString(), status: s.status, semRede: s.semRede, user: s.user, channel: s.channel, mounted: s.mounted, modoEnvio: s.modoEnvio, stats: s.stats, activity: s.activity, cifra: s.cifra, rclone: s.rclone, fuse: s.fuse };
+      const out = { pid: process.pid, atualizado: new Date().toISOString(), status: s.status, semRede: s.semRede, user: s.user, channel: s.channel, mounted: s.mounted, modoEnvio: s.modoEnvio, stats: s.stats, activity: s.activity, limiteEnvio: s.limiteEnvio, cifra: s.cifra, rclone: s.rclone, fuse: s.fuse };
       try { fs.writeFileSync(arqStatus + '.tmp', JSON.stringify(out)); fs.renameSync(arqStatus + '.tmp', arqStatus); } catch {}
     };
     clearTimeout(pendente);
@@ -247,6 +247,7 @@ function cmdStatus() {
   if (s.mounted) console.log(`  drive:       ${s.mounted.path} (${s.mounted.via}, ${s.modoEnvio === 'cache' ? 'disk cache' : 'direct upload'})`);
   if (s.stats) console.log(`  contents:    ${s.stats.files} file(s), ${s.stats.dirs} folder(s), ${gb(s.stats.bytes)}`);
   if (s.cifra) console.log(`  encryption:  ${s.cifra.ligado ? 'on' : s.cifra.bloqueado ? 'ON but locked here: uploads refused (node cli.js unlock)' : s.cifra.precisaSenha ? 'password needed (node cli.js unlock)' : 'off'}`);
+  if (s.limiteEnvio) console.log(`  speed limit: Telegram is limiting uploads since ${new Date(s.limiteEnvio.desde).toLocaleTimeString('en-GB')} (${s.limiteEnvio.esperas} waits so far)`);
   for (const a of s.activity || []) console.log(`  ${a.type === 'enviando' ? 'uploading  ' : 'downloading'}  ${a.name}  ${a.total ? Math.floor((a.done / a.total) * 100) + '%' : gb(a.done)}`);
   console.log(`  updated:     ${s.atualizado}`);
 }
