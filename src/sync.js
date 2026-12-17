@@ -170,8 +170,11 @@ function mesclarIndices(base, local, remoto) {
     const sb = assinatura(b), sl = assinatura(l), sr = assinatura(r);
     let pega = null;
     if (l && r) pega = sl === sr ? l : sl === sb ? r : sr === sb ? l : ((r.mtime || 0) > (l.mtime || 0) ? r : l);
-    else if (l) pega = b && sl === sb ? null : l;       // apagado no outro computador
-    else pega = b && sr === sb ? null : r;              // apagado neste computador
+    // Present on one side only. It used to be dropped when the common base had it ("deleted on the other
+    // computer"), but an index saved by a computer that had not yet seen ours looks exactly the same —
+    // and a 16 GB upload was thrown away that way. Only a tombstone (checked just below) deletes now:
+    // every removal and rename writes one.
+    else pega = l || r;
     const tombAt = tombstones[k] || 0;
     if (pega && tombAt) {
       const nodeTime = Math.max(Number(pega.mtime) || 0, Number(pega.ctime) || 0);

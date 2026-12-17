@@ -75,7 +75,7 @@ const tg = {
   const mk = (nodes, meta) => ({ rev: 1, nodes: [{ path: '/', type: 'dir' }, ...nodes], meta: meta || {} });
   const f = (p, id, mtime = 1) => ({ path: p, type: 'file', size: 1, parts: [{ msgId: id, size: 1 }], mtime });
   const base = mk([f('/a.txt', 1), f('/b.txt', 2), f('/c.txt', 3), { path: '/P', type: 'dir' }]);
-  const local = mk([f('/a.txt', 1), f('/c.txt', 33, 5), { path: '/P', type: 'dir' }, f('/P/local.txt', 4)]); // apagou b, mudou c
+  const local = mk([f('/a.txt', 1), f('/c.txt', 33, 5), { path: '/P', type: 'dir' }, f('/P/local.txt', 4)], { tombstones: { '/b.txt': 10 } }); // apagou b (a real removal leaves a tombstone), mudou c
   const remoto = mk([f('/a.txt', 1), f('/b.txt', 2), f('/c.txt', 3), f('/remoto.txt', 5)], { sync: { chats: { self: { on: true, lastId: 50, at: 2 } } } }); // apagou P, criou remoto
   const { json, igualAoRemoto } = mesclarIndices(base, local, remoto);
   const paths = json.nodes.map((n) => n.path).sort();
@@ -89,6 +89,22 @@ const tg = {
   const r2 = mesclarIndices(remoto, remoto, remoto);
   assert.strictEqual(r2.igualAoRemoto, true);
   console.log('OK: mesclagem entre computadores');
+
+  // The race that lost a 16 GB upload: this computer uploads big.bin and saves the index (base = local,
+  // both have the file); the other computer, which had not seen that save yet, saves its own index a
+  // moment later (remote = no big.bin, but with a new file of its own). Nothing was deleted by anyone.
+  const comBig = mk([f('/a.txt', 1), f('/big.bin', 70, 50)]);
+  const doOutro = mk([f('/a.txt', 1), f('/delas.pdf', 80, 60)]);
+  const corrida = mesclarIndices(comBig, comBig, doOutro);
+  assert.deepStrictEqual(corrida.json.nodes.map((n) => n.path).sort(), ['/a.txt', '/big.bin', '/delas.pdf'], 'a file missing from a stale remote index is NOT a deletion');
+  assert.strictEqual(corrida.igualAoRemoto, false, 'and the merged index is saved again so the other computer gets it');
+  // a real deletion on the other computer still wins, because it carries a tombstone
+  const apagouLa = mk([f('/a.txt', 1)], { tombstones: { '/big.bin': 99 } });
+  assert.deepStrictEqual(mesclarIndices(comBig, comBig, apagouLa).json.nodes.map((n) => n.path).sort(), ['/a.txt']);
+  // and a file re-created after the deletion survives
+  const recriado = mk([f('/a.txt', 1), f('/big.bin', 71, 150)]);
+  assert.deepStrictEqual(mesclarIndices(comBig, recriado, apagouLa).json.nodes.map((n) => n.path).sort(), ['/a.txt', '/big.bin']);
+  console.log('OK: an index saved by a computer that had not seen ours does not delete our files');
 
   // tombstones: delete survives merge even when base is missing/stale, unless re-created later
   const ti = new IndexStore(path.join(tmp, 'tomb.json'));
