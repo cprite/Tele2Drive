@@ -119,7 +119,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await m2.unmount();
   assert.strictEqual(await infoMontagem(dir), null);
   try { process.kill(pidOrfao, 'SIGKILL'); } catch {}
+  await assert.rejects(fsp.writeFile(path.join(dir, 'fora.txt'), 'x'), /EACCES|EPERM/, 'unmounted folder must refuse writes');
+  await m2.mount({ letter: dir, ...opts }); // and it still mounts again afterwards
+  await fsp.writeFile(path.join(dir, 'Docs', 'de-novo.txt'), 'oi');
+  await m2.unmount();
   console.log('OK: stale mount from a previous run is replaced');
+  console.log('OK: the folder is read-only while nothing is mounted');
 
   await server.close();
   fs.rmSync(base, { recursive: true, force: true });

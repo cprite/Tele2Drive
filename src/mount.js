@@ -291,7 +291,16 @@ class Mounter {
     await fs.promises.mkdir(dir, { recursive: true });
     const itens = await fs.promises.readdir(dir);
     if (itens.some((n) => n !== '.DS_Store')) throw new Error(`The folder ${dir} is not empty. The drive needs an empty folder: pick another one.`);
+    // While nothing is mounted the folder is read-only: a copy made "into the drive" at that moment fails
+    // loudly instead of landing on the local disk (and then blocking the next mount).
+    await this._trancar(dir);
     return itens.length ? ['--allow-non-empty'] : []; // only Finder's .DS_Store in there
+  }
+
+  /** Unmounted folder -> read-only (fusermount needs it writable, so _tentarPosix opens it just before mounting). */
+  async _trancar(dir) {
+    if (!dir || await infoMontagem(dir)) return; // never chmod the mounted drive itself
+    await fs.promises.chmod(dir, 0o555).catch(() => {});
   }
 
   async _mountPosix({ letter, port, token, label, cacheSizeGB, comCache }) {
@@ -329,6 +338,7 @@ class Mounter {
       ...(nfs ? [] : [`--devname=${DEVNAME}`]),
       ...extras,
     ];
+    await fs.promises.chmod(dir, 0o755).catch(() => {});
     this.log('Mounting with rclone at', dir, `(${via}${cache ? ', with disk cache' : ', direct upload, no disk cache'})`);
     const proc = spawn(this.rclonePath, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -348,11 +358,11 @@ class Mounter {
       if (this.proc === proc) {
         const estavaMontado = !!this.letter;
         this.proc = null; this.mode = null; this.letter = null; this.root = null; this.via = null;
-        if (estavaMontado) { desmontarForcado(dir).catch(() => {}); if (this.onUnexpectedExit) this.onUnexpectedExit(code); }
+        if (estavaMontado) { desmontarForcado(dir).catch(() => {}).then(() => this._trancar(dir)); if (this.onUnexpectedExit) this.onUnexpectedExit(code); }
       }
     });
     for (let i = 0; i < 60; i++) {
-      if (exited) throw new Error('rclone could not mount: ' + (falhaAoIniciar ? falhaAoIniciar.message : lastErr));
+      if (exited) { await this._trancar(dir); throw new Error('rclone could not mount: ' + (falhaAoIniciar ? falhaAoIniciar.message : lastErr)); }
       if (await infoMontagem(dir)) {
         this.mode = 'rclone'; this.letter = dir; this.root = dir; this.via = via;
         return { mode: 'rclone', letter: dir, path: dir, rotulo: dir, via };
@@ -360,6 +370,7 @@ class Mounter {
       await sleep(500);
     }
     await this._unmountPosix();
+    await this._trancar(dir);
     throw new Error('Timed out waiting for the drive to appear. ' + lastErr);
   }
 
@@ -375,6 +386,7 @@ class Mounter {
     }
     // a file still open in some program keeps the mount busy: detach it anyway, or the folder stays broken
     if (dir && await infoMontagem(dir)) await desmontarForcado(dir);
+    await this._trancar(dir);
   }
 }
 
