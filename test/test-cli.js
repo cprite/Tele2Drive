@@ -104,6 +104,58 @@ const cli = (dir, ...args) => { const r = spawnSync(process.execPath, [CLI, ...a
   assert.strictEqual(cli(d3, 'status').code, 3);
   console.log('OK: SIGTERM unmounts and exits cleanly');
 
+  // ---------- encryption password
+  const cliFake = (dir, ...args) => { const r = spawnSync(process.execPath, ['-r', FAKE, CLI, ...args, '--data', dir], { encoding: 'utf8' }); return { code: r.status, out: r.stdout + r.stderr }; };
+  const arqSenha = path.join(base, 'senha.txt'), arqNova = path.join(base, 'nova.txt');
+  fs.writeFileSync(arqSenha, 'correct horse battery\n'); fs.writeFileSync(arqNova, 'another long password\n');
+  r = cliFake(d3, 'encrypt', 'status');
+  assert.ok(/Encryption is OFF/.test(r.out), r.out);
+  r = cliFake(d3, 'encrypt', 'on', '--password-file', arqSenha);
+  assert.strictEqual(r.code, 0, r.out);
+  assert.ok(/Encryption is ON/.test(r.out) && /cannot be recovered/.test(r.out));
+  assert.deepStrictEqual(JSON.parse(cliFake(d3, 'encrypt', 'status', '--json').out), { ligado: true, existe: true, desbloqueada: true, precisaSenha: false });
+  const cfgBruto = fs.readFileSync(path.join(d3, 'config.json'), 'utf8');
+  assert.ok(!cfgBruto.includes('correct horse') && JSON.parse(cfgBruto).chaveCifraEnc.startsWith('l1:'), 'neither the password nor the key is stored in plain text');
+  assert.ok(!fs.readFileSync(path.join(d3, 'indice.json'), 'utf8').includes('correct horse'));
+
+  // files written now are stored encrypted, and read back in clear
+  saida = '';
+  const p2 = spawn(process.execPath, ['-r', FAKE, CLI, 'run', '--data', d3], { stdio: ['ignore', 'pipe', 'pipe'] });
+  p2.stdout.on('data', (d) => { saida += d; }); p2.stderr.on('data', (d) => { saida += d; });
+  const fim2 = new Promise((res) => p2.on('exit', (code) => res(code)));
+  for (let i = 0; i < 120; i++) { try { s = JSON.parse(cli(d3, 'status', '--json').out); } catch { s = null; } if ((s && s.mounted) || p2.exitCode !== null) break; await sleep(500); }
+  assert.ok(s && s.mounted, 'second run did not mount:\n' + saida);
+  assert.strictEqual(s.cifra.ligado, true);
+  await fsp.writeFile(path.join(mnt, 'segredo.txt'), 'top secret contents');
+  assert.strictEqual(await fsp.readFile(path.join(mnt, 'segredo.txt'), 'utf8'), 'top secret contents');
+  await fsp.writeFile(path.join(mnt, 'dump.bin'), 'x');
+  r = cli(d3, 'encrypt', 'off');
+  assert.strictEqual(r.code, 1, 'encryption cannot be changed under a running drive');
+  for (let i = 0; i < 20 && !/encrypted\)/.test(saida); i++) await sleep(250);
+  assert.ok(/segredo\.txt .*encrypted\)/.test(saida), 'the upload is reported as encrypted:\n' + saida);
+  p2.kill('SIGTERM');
+  assert.strictEqual(await fim2, 0);
+  const nos = JSON.parse(fs.readFileSync(path.join(d3, 'indice.json'), 'utf8'));
+  const txt = JSON.stringify(nos);
+  assert.ok(/"cx":/.test(txt), 'encrypted parts carry their IV in the index');
+
+  r = cliFake(d3, 'encrypt', 'change', '--password-file', arqNova, '--new-password-file', arqSenha);
+  assert.strictEqual(r.code, 1); assert.ok(/Wrong encryption password/.test(r.out), r.out);
+  r = cliFake(d3, 'encrypt', 'change', '--password-file', arqSenha, '--new-password-file', arqNova);
+  assert.strictEqual(r.code, 0, r.out);
+  r = cliFake(d3, 'encrypt', 'off');
+  assert.strictEqual(r.code, 0, r.out);
+  assert.strictEqual(JSON.parse(cliFake(d3, 'encrypt', 'status', '--json').out).ligado, false);
+  // "another computer": the key is gone locally, the vault is in the index -> unlock with the NEW password
+  const st3 = new ConfigStore(d3); const c3 = st3.load(); c3.chaveCifra = ''; c3.cifrar = false; st3.save(c3);
+  assert.strictEqual(JSON.parse(cliFake(d3, 'encrypt', 'status', '--json').out).precisaSenha, true);
+  r = cliFake(d3, 'unlock', '--password-file', arqSenha);
+  assert.ok(r.code !== 0 && /Wrong encryption password/.test(r.out), r.out);
+  r = cliFake(d3, 'unlock', '--password-file', arqNova);
+  assert.strictEqual(r.code, 0, r.out);
+  assert.strictEqual(JSON.parse(cliFake(d3, 'encrypt', 'status', '--json').out).desbloqueada, true);
+  console.log('OK: encryption password (on, status, encrypted upload, change, off, unlock elsewhere)');
+
   fs.rmSync(base, { recursive: true, force: true });
   console.log('\nALL TESTS PASSED');
 })().then(() => process.exit(0), (e) => { console.error('FAILED:', e); process.exit(1); });

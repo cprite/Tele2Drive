@@ -110,7 +110,35 @@ Good to know:
   without a desktop session there is no keyring to use. A login the desktop app stored in the
   system keyring cannot be read here; sign in again with `cli.js login`.
 - Importing existing chats (the Sync screen) is only in the desktop app for now. Folder channels,
-  multi-computer sync and encryption (`cli.js unlock`) work.
+  multi-computer sync and encryption work.
+
+### Encryption password
+
+Telegram channels are not end-to-end encrypted, so anything sensitive should be encrypted before
+it leaves your computer. Tele2Drive does that with one password per account:
+
+```bash
+systemctl --user stop tele2drive.service     # if it runs as a service
+node cli.js encrypt on                       # asks for a new password, twice
+systemctl --user start tele2drive.service
+```
+
+From then on every upload is encrypted here with AES-256; Telegram stores scrambled files with
+random names (`<random>.tdc`), and the drive shows them as normal files. `encrypt status`,
+`encrypt change` and `encrypt off` do what they say; on another computer of the same account,
+`node cli.js unlock` asks for the password once. `--password-file <file>` avoids the prompt in
+scripts.
+
+What it does and does not protect:
+
+- The password never leaves the computer and is not stored. A random master key is, wrapped with
+  the password (scrypt + AES-256-GCM) in the index, and kept locally so you are not asked again.
+- **A lost password cannot be recovered**, and encrypted files only open through Tele2Drive, not
+  in the Telegram app.
+- File and folder **names, sizes and dates are not hidden**: the index that holds them is saved in
+  your channel unencrypted, and folder channels carry the folder's name.
+- Files uploaded before turning it on stay as they were; copy them again to encrypt them.
+- The cipher (AES-CTR) keeps contents secret but does not detect tampering with the stored bytes.
 
 ## Download
 

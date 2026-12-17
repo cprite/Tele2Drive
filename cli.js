@@ -21,7 +21,11 @@ Usage: node cli.js <command> [options]
   login --phone +441234...  Sign in with a phone number and the code Telegram sends
   run                       Connect, mount the drive and keep running (Ctrl+C unmounts and exits)
   status                    What the running "run" process is doing
-  unlock                    Enter the encryption password (accounts that use encrypted files)
+  encrypt on                Encrypt every new upload with a password (AES-256, done on this computer)
+  encrypt off               Stop encrypting new uploads (encrypted files still open)
+  encrypt change            Change the encryption password
+  encrypt status            Is encryption on, and is the password known on this computer?
+  unlock                    Enter the encryption password on another computer of the same account
   logout                    End the Telegram session on this computer
   service install           Start "run" at boot (systemd user unit on Linux, LaunchAgent on macOS)
   service uninstall         Remove it
@@ -36,13 +40,15 @@ Options for "run" (remembered for next time):
 Everywhere:
   --data <folder>           Data folder (default ${pastaPadrao()}; or TELE2DRIVE_DATA)
   --no-check                key: do not ask Telegram whether the key is valid
+  --password-file <file>    encrypt/unlock: read the password from the first line of a file
+  --new-password-file <f>   encrypt change: the new password
   --json                    status: machine-readable output
 `;
 
 // ---------- arguments
 const argv = process.argv.slice(2);
 const pos = [], opt = {};
-const COM_VALOR = new Set(['data', 'mount-point', 'mode', 'cache-size', 'cache-dir', 'phone']);
+const COM_VALOR = new Set(['data', 'mount-point', 'mode', 'cache-size', 'cache-dir', 'phone', 'password-file', 'new-password-file']);
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (!a.startsWith('--')) { pos.push(a); continue; }
@@ -238,9 +244,89 @@ function cmdStatus() {
   if (s.user) console.log(`  account:     ${s.user.name || s.user.phone || '?'}`);
   if (s.mounted) console.log(`  drive:       ${s.mounted.path} (${s.mounted.via}, ${s.modoEnvio === 'cache' ? 'disk cache' : 'direct upload'})`);
   if (s.stats) console.log(`  contents:    ${s.stats.files} file(s), ${s.stats.dirs} folder(s), ${gb(s.stats.bytes)}`);
-  if (s.cifra && s.cifra.precisaSenha) console.log('  encryption:  password needed (node cli.js unlock)');
+  if (s.cifra) console.log(`  encryption:  ${s.cifra.ligado ? 'on' : s.cifra.precisaSenha ? 'password needed (node cli.js unlock)' : 'off'}`);
   for (const a of s.activity || []) console.log(`  ${a.type === 'enviando' ? 'uploading  ' : 'downloading'}  ${a.name}  ${a.total ? Math.floor((a.done / a.total) * 100) + '%' : gb(a.done)}`);
   console.log(`  updated:     ${s.atualizado}`);
+}
+
+// ---------- encryption password
+function senhaDeArquivo(arq) {
+  let t;
+  try { t = fs.readFileSync(path.resolve(arq), 'utf8'); } catch (e) { morrer(`Cannot read ${arq}: ${e.message}`); }
+  const s = t.split(/\r?\n/)[0];
+  if (!s) morrer(`${arq} is empty.`);
+  return s;
+}
+async function senhaNova(arq) {
+  if (arq) return senhaDeArquivo(arq);
+  for (;;) {
+    const a = await perguntar('New encryption password (at least 6 characters; longer is better): ', { oculto: true });
+    if (a.length < 6) { console.log('Too short.'); continue; }
+    if (a === await perguntar('Type it again: ', { oculto: true })) return a;
+    console.log('The two do not match, try again.');
+  }
+}
+const AVISO_SENHA = `Keep this password somewhere safe, off this computer.
+If it is lost, the encrypted files cannot be recovered by anyone, Telegram included.`;
+
+/** Engine signed in and with the index loaded (the key vault lives in the index), nothing mounted. */
+async function engineConectado() {
+  const { engine, config } = criarEngine({ silencioso: true });
+  if (!config.session) morrer('Not signed in. Run: node cli.js login');
+  engine.onLoggedIn = null;
+  if (!(await engine.resume())) morrer('Could not sign in with the saved login. Run: node cli.js login');
+  return engine;
+}
+
+function estadoCifraLocal() {
+  const cfg = new ConfigStore(dataDir).load();
+  let cofre = null;
+  try { cofre = (JSON.parse(fs.readFileSync(path.join(dataDir, 'indice.json'), 'utf8')).meta || {}).cifra || null; } catch {}
+  const temChave = !!cfg.chaveCifra;
+  return { ligado: !!cfg.cifrar && temChave, existe: !!cofre, desbloqueada: temChave, precisaSenha: !!cofre && !temChave };
+}
+
+async function cmdEncrypt() {
+  const acao = pos[1] || 'status';
+  if (acao === 'status') {
+    let c = null;
+    if (pidRodando()) { try { c = JSON.parse(fs.readFileSync(arqStatus, 'utf8')).cifra; } catch {} }
+    c = c || estadoCifraLocal();
+    if (opt.json) { console.log(JSON.stringify(c)); return; }
+    console.log(c.ligado ? 'Encryption is ON: every new upload is encrypted before it leaves this computer.'
+      : c.precisaSenha ? 'This account has encrypted files, but the password was not entered on this computer (node cli.js unlock).'
+      : c.existe ? 'Encryption is OFF for new uploads. Files encrypted earlier still open here.'
+      : 'Encryption is OFF. Turn it on with: node cli.js encrypt on');
+    if (c.ligado || c.existe) console.log('Not hidden by encryption: file and folder names, sizes and dates (kept in the index, in your channel).');
+    return;
+  }
+  if (!['on', 'off', 'change'].includes(acao)) morrer('Usage: node cli.js encrypt on|off|change|status');
+  exigirParado('changing encryption (the running drive would not notice the change)');
+
+  if (acao === 'off') {
+    const { engine } = criarEngine({ silencioso: true });
+    engine.desligarCifra();
+    console.log('Encryption is off for the next uploads. Files already encrypted stay encrypted and still open here.');
+    return;
+  }
+  const engine = await engineConectado();
+  try {
+    if (acao === 'on') {
+      await engine.buscarMudancas().catch(() => {}); // another computer may have created the password already
+      const c = engine._cifraInfo();
+      if (c.existe && c.desbloqueada) await engine.ligarCifra();
+      else if (c.existe) await engine.ligarCifra(opt['password-file'] ? senhaDeArquivo(opt['password-file']) : await perguntar('Encryption password of this account: ', { oculto: true }));
+      else { await engine.ligarCifra(await senhaNova(opt['password-file'])); console.log(AVISO_SENHA); }
+      console.log('Encryption is ON: files uploaded from now on are encrypted. Files already on the drive are not changed.');
+    } else {
+      if (!engine.index.meta.cifra) morrer('Encryption was never turned on in this account. Use: node cli.js encrypt on');
+      const atual = opt['password-file'] ? senhaDeArquivo(opt['password-file']) : await perguntar('Current encryption password: ', { oculto: true });
+      engine.trocarSenhaCifra(atual, await senhaNova(opt['new-password-file']));
+      console.log('Encryption password changed. Other computers of this account will ask for the new one.');
+      console.log(AVISO_SENHA);
+    }
+    await engine.backupNow().catch(() => {}); // the wrapped key travels in the index: save it now
+  } finally { await engine.shutdown(); }
 }
 
 async function cmdUnlock() {
@@ -250,7 +336,7 @@ async function cmdUnlock() {
   if (!(await engine.resume())) morrer('Could not sign in with the saved login. Run: node cli.js login');
   try {
     if (!engine.index.meta.cifra) { console.log('This account has no encrypted files.'); return; }
-    engine.desbloquearCifra(await perguntar('Encryption password: ', { oculto: true }));
+    engine.desbloquearCifra(opt['password-file'] ? senhaDeArquivo(opt['password-file']) : await perguntar('Encryption password: ', { oculto: true }));
     console.log('Password accepted: encrypted files open on this computer now.');
   } finally { await engine.shutdown(); }
 }
@@ -323,7 +409,7 @@ WantedBy=default.target
 (async () => {
   const cmd = pos[0];
   if (!cmd || cmd === 'help' || opt.help) { console.log(AJUDA); return; }
-  const cmds = { key: cmdKey, login: cmdLogin, run: cmdRun, status: cmdStatus, unlock: cmdUnlock, logout: cmdLogout, service: cmdService };
+  const cmds = { key: cmdKey, login: cmdLogin, run: cmdRun, status: cmdStatus, encrypt: cmdEncrypt, unlock: cmdUnlock, logout: cmdLogout, service: cmdService };
   if (!cmds[cmd]) morrer(`Unknown command "${cmd}".\n\n${AJUDA}`);
   await cmds[cmd]();
   if (cmd !== 'run') process.exit(0);
