@@ -21,6 +21,7 @@ Usage: node cli.js <command> [options]
   login --phone +441234...  Sign in with a phone number and the code Telegram sends
   run                       Connect, mount the drive and keep running (Ctrl+C unmounts and exits)
   status                    What the running "run" process is doing
+  speedtest                 Measure this computer's upload/download speed to Telegram (drive stopped)
   encrypt on                Encrypt every new upload with a password (AES-256, done on this computer)
   encrypt off               Stop encrypting new uploads (encrypted files still open)
   encrypt change            Change the encryption password
@@ -39,6 +40,7 @@ Options for "run" (remembered for next time):
 
 Everywhere:
   --data <folder>           Data folder (default ${pastaPadrao()}; or TELE2DRIVE_DATA)
+  --size <MB>               speedtest: how much to send (default 20)
   --no-check                key: do not ask Telegram whether the key is valid
   --password-file <file>    encrypt/unlock: read the password from the first line of a file
   --new-password-file <f>   encrypt change: the new password
@@ -48,7 +50,7 @@ Everywhere:
 // ---------- arguments
 const argv = process.argv.slice(2);
 const pos = [], opt = {};
-const COM_VALOR = new Set(['data', 'mount-point', 'mode', 'cache-size', 'cache-dir', 'phone', 'password-file', 'new-password-file']);
+const COM_VALOR = new Set(['size', 'data', 'mount-point', 'mode', 'cache-size', 'cache-dir', 'phone', 'password-file', 'new-password-file']);
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (!a.startsWith('--')) { pos.push(a); continue; }
@@ -331,6 +333,44 @@ async function cmdEncrypt() {
   } finally { await engine.shutdown(); }
 }
 
+/** Sends random data straight to Telegram and reads it back: the drive, rclone and the disk are not involved. */
+async function cmdSpeedtest() {
+  exigirParado('running the speed test (it uses the same Telegram session)');
+  const mb = Math.max(1, Math.min(2000, Number(opt.size) || 20));
+  const engine = await engineConectado();
+  const tg = engine.tg, MB = 1024 * 1024;
+  const fmt = (bytes, ms) => `${(bytes / MB / (ms / 1000)).toFixed(2)} MB/s`;
+  let msgId = null;
+  try {
+    console.log(`Node ${process.version} on ${process.platform}/${process.arch}`);
+    // round trips of a tiny request: the latency to Telegram, and where Telegram thinks we are (a VPN shows here)
+    try {
+      const { Api } = require('telegram');
+      const tempos = []; let dc = null;
+      for (let i = 0; i < 5; i++) { const t = Date.now(); dc = await tg.client.invoke(new Api.help.GetNearestDc()); tempos.push(Date.now() - t); }
+      tempos.sort((a, b) => a - b);
+      console.log(`Latency: ${tempos[2]} ms median (min ${tempos[0]}, max ${tempos[4]}) — account on DC${dc.thisDc}, nearest DC${dc.nearestDc}, seen from country ${dc.country}`);
+    } catch (e) { console.log('Latency: could not measure (' + (e.errorMessage || e.message) + ')'); }
+
+    const dados = require('crypto').randomBytes(MB);
+    tg.esperas = 0; tg.esperaSeg = 0;
+    const envio = tg.novoEnvio({ nome: 'tele2drive-speedtest.bin', tamanho: mb * MB });
+    let t0 = Date.now();
+    for (let i = 0; i < mb; i++) await envio.escrever(dados);
+    const r = await envio.concluir('Tele2Drive speed test (safe to delete)');
+    msgId = r.msgId;
+    const up = Date.now() - t0;
+    console.log(`Upload:   ${mb} MB in ${(up / 1000).toFixed(1)} s = ${fmt(mb * MB, up)}` + (tg.esperas ? `   (Telegram rate limit hit ${tg.esperas}x, ${tg.esperaSeg}s spent waiting)` : '   (no rate limiting)'));
+    t0 = Date.now(); let lidos = 0;
+    for await (const b of tg.readRange({ msgId, size: r.size }, 0, r.size - 1)) lidos += b.length;
+    const down = Date.now() - t0;
+    console.log(`Download: ${(lidos / MB).toFixed(0)} MB in ${(down / 1000).toFixed(1)} s = ${fmt(lidos, down)}`);
+  } finally {
+    if (msgId) await tg.deleteMessages([msgId]).catch(() => console.log('Could not delete the test file: remove "tele2drive-speedtest.bin" from the Tele2Drive channel by hand.'));
+    await engine.shutdown();
+  }
+}
+
 async function cmdUnlock() {
   exigirParado('entering the encryption password');
   const { engine, config } = criarEngine({ silencioso: true });
@@ -411,7 +451,7 @@ WantedBy=default.target
 (async () => {
   const cmd = pos[0];
   if (!cmd || cmd === 'help' || opt.help) { console.log(AJUDA); return; }
-  const cmds = { key: cmdKey, login: cmdLogin, run: cmdRun, status: cmdStatus, encrypt: cmdEncrypt, unlock: cmdUnlock, logout: cmdLogout, service: cmdService };
+  const cmds = { key: cmdKey, login: cmdLogin, run: cmdRun, status: cmdStatus, speedtest: cmdSpeedtest, encrypt: cmdEncrypt, unlock: cmdUnlock, logout: cmdLogout, service: cmdService };
   if (!cmds[cmd]) morrer(`Unknown command "${cmd}".\n\n${AJUDA}`);
   await cmds[cmd]();
   if (cmd !== 'run') process.exit(0);

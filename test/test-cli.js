@@ -156,6 +156,11 @@ const cli = (dir, ...args) => { const r = spawnSync(process.execPath, [CLI, ...a
   assert.strictEqual(JSON.parse(cliFake(d3, 'encrypt', 'status', '--json').out).desbloqueada, true);
   console.log('OK: encryption password (on, status, encrypted upload, change, off, unlock elsewhere)');
 
+  r = cliFake(d3, 'speedtest', '--size', '3');
+  assert.strictEqual(r.code, 0, r.out);
+  assert.ok(/Upload:   3 MB in .* MB\/s/.test(r.out) && /Download: 3 MB in/.test(r.out), r.out);
+  console.log('OK: speedtest sends, reads back and cleans up');
+
   // ---------- the switch belongs to the account: another computer must not upload in clear
   r = cliFake(d3, 'encrypt', 'on');                      // key already unlocked here: no password asked
   assert.strictEqual(r.code, 0, r.out);

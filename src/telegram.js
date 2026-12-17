@@ -229,6 +229,7 @@ class TelegramStorage {
     const totalConhecido = conhecido ? Math.max(1, Math.ceil(tamanho / UP_PARTE)) : -1;
     let pend = [], pendTam = 0, idx = 0, recebido = 0, enviado = 0, erro = null, cancelado = false;
     const voando = new Set();
+    let avisouEspera = false;
     const mandar = (i, bytes, total) => {
       const p = (async () => {
         for (let t = 0; ; t++) {
@@ -243,7 +244,12 @@ class TelegramStorage {
             if (onProgress) onProgress(enviado);
             return;
           } catch (e) {
-            if (e.seconds) { await new Promise((r) => setTimeout(r, Math.min(e.seconds, 60) * 1000)); continue; }
+            if (e.seconds) {
+              // Telegram's rate limit (FLOOD_WAIT): it used to be silent, which made slow uploads a mystery
+              tg.esperas = (tg.esperas || 0) + 1; tg.esperaSeg = (tg.esperaSeg || 0) + Math.min(e.seconds, 60);
+              if (!avisouEspera && tg.log) { avisouEspera = true; tg.log(`Telegram is rate-limiting uploads (asked to wait ${e.seconds}s) while sending ${nome}.`); }
+              await new Promise((r) => setTimeout(r, Math.min(e.seconds, 60) * 1000)); continue;
+            }
             if (t < 8) { await new Promise((r) => setTimeout(r, 1000 * (t + 1))); continue; }
             throw e;
           }
