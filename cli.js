@@ -244,7 +244,7 @@ function cmdStatus() {
   if (s.user) console.log(`  account:     ${s.user.name || s.user.phone || '?'}`);
   if (s.mounted) console.log(`  drive:       ${s.mounted.path} (${s.mounted.via}, ${s.modoEnvio === 'cache' ? 'disk cache' : 'direct upload'})`);
   if (s.stats) console.log(`  contents:    ${s.stats.files} file(s), ${s.stats.dirs} folder(s), ${gb(s.stats.bytes)}`);
-  if (s.cifra) console.log(`  encryption:  ${s.cifra.ligado ? 'on' : s.cifra.precisaSenha ? 'password needed (node cli.js unlock)' : 'off'}`);
+  if (s.cifra) console.log(`  encryption:  ${s.cifra.ligado ? 'on' : s.cifra.bloqueado ? 'ON but locked here: uploads refused (node cli.js unlock)' : s.cifra.precisaSenha ? 'password needed (node cli.js unlock)' : 'off'}`);
   for (const a of s.activity || []) console.log(`  ${a.type === 'enviando' ? 'uploading  ' : 'downloading'}  ${a.name}  ${a.total ? Math.floor((a.done / a.total) * 100) + '%' : gb(a.done)}`);
   console.log(`  updated:     ${s.atualizado}`);
 }
@@ -283,7 +283,8 @@ function estadoCifraLocal() {
   let cofre = null;
   try { cofre = (JSON.parse(fs.readFileSync(path.join(dataDir, 'indice.json'), 'utf8')).meta || {}).cifra || null; } catch {}
   const temChave = !!cfg.chaveCifra;
-  return { ligado: !!cfg.cifrar && temChave, existe: !!cofre, desbloqueada: temChave, precisaSenha: !!cofre && !temChave };
+  const quer = cofre && typeof cofre.ativa === 'boolean' ? cofre.ativa : !!cfg.cifrar; // account-wide switch, see engine._querCifrar
+  return { ligado: quer && temChave, existe: !!cofre, desbloqueada: temChave, precisaSenha: !!cofre && !temChave, bloqueado: quer && !temChave };
 }
 
 async function cmdEncrypt() {
@@ -293,7 +294,8 @@ async function cmdEncrypt() {
     if (pidRodando()) { try { c = JSON.parse(fs.readFileSync(arqStatus, 'utf8')).cifra; } catch {} }
     c = c || estadoCifraLocal();
     if (opt.json) { console.log(JSON.stringify(c)); return; }
-    console.log(c.ligado ? 'Encryption is ON: every new upload is encrypted before it leaves this computer.'
+    console.log(c.ligado ? 'Encryption is ON for this account: every new upload, from any computer, is encrypted before it leaves.'
+      : c.bloqueado ? 'Encryption is ON for this account, but the password was not entered on this computer: uploads from here are refused until you run "node cli.js unlock".'
       : c.precisaSenha ? 'This account has encrypted files, but the password was not entered on this computer (node cli.js unlock).'
       : c.existe ? 'Encryption is OFF for new uploads. Files encrypted earlier still open here.'
       : 'Encryption is OFF. Turn it on with: node cli.js encrypt on');
@@ -337,7 +339,7 @@ async function cmdUnlock() {
   try {
     if (!engine.index.meta.cifra) { console.log('This account has no encrypted files.'); return; }
     engine.desbloquearCifra(opt['password-file'] ? senhaDeArquivo(opt['password-file']) : await perguntar('Encryption password: ', { oculto: true }));
-    console.log('Password accepted: encrypted files open on this computer now.');
+    console.log('Password accepted: encrypted files open on this computer now.' + (engine._querCifrar() ? ' New uploads from here are encrypted.' : ' Encryption of new uploads is off for this account (node cli.js encrypt on).'));
   } finally { await engine.shutdown(); }
 }
 

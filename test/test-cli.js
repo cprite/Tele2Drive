@@ -113,7 +113,7 @@ const cli = (dir, ...args) => { const r = spawnSync(process.execPath, [CLI, ...a
   r = cliFake(d3, 'encrypt', 'on', '--password-file', arqSenha);
   assert.strictEqual(r.code, 0, r.out);
   assert.ok(/Encryption is ON/.test(r.out) && /cannot be recovered/.test(r.out));
-  assert.deepStrictEqual(JSON.parse(cliFake(d3, 'encrypt', 'status', '--json').out), { ligado: true, existe: true, desbloqueada: true, precisaSenha: false });
+  assert.deepStrictEqual(JSON.parse(cliFake(d3, 'encrypt', 'status', '--json').out), { ligado: true, existe: true, desbloqueada: true, precisaSenha: false, bloqueado: false });
   const cfgBruto = fs.readFileSync(path.join(d3, 'config.json'), 'utf8');
   assert.ok(!cfgBruto.includes('correct horse') && JSON.parse(cfgBruto).chaveCifraEnc.startsWith('l1:'), 'neither the password nor the key is stored in plain text');
   assert.ok(!fs.readFileSync(path.join(d3, 'indice.json'), 'utf8').includes('correct horse'));
@@ -155,6 +155,38 @@ const cli = (dir, ...args) => { const r = spawnSync(process.execPath, [CLI, ...a
   assert.strictEqual(r.code, 0, r.out);
   assert.strictEqual(JSON.parse(cliFake(d3, 'encrypt', 'status', '--json').out).desbloqueada, true);
   console.log('OK: encryption password (on, status, encrypted upload, change, off, unlock elsewhere)');
+
+  // ---------- the switch belongs to the account: another computer must not upload in clear
+  r = cliFake(d3, 'encrypt', 'on');                      // key already unlocked here: no password asked
+  assert.strictEqual(r.code, 0, r.out);
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(d3, 'indice.json'), 'utf8')).meta.cifra.ativa, true, 'the switch is saved in the index');
+  const st4 = new ConfigStore(d3); const c4 = st4.load(); c4.chaveCifra = ''; c4.cifrar = false; st4.save(c4); // = a computer that never saw the password
+  assert.deepStrictEqual(JSON.parse(cliFake(d3, 'encrypt', 'status', '--json').out), { ligado: false, existe: true, desbloqueada: false, precisaSenha: true, bloqueado: true });
+  const rodar = async () => {
+    saida = '';
+    const q = spawn(process.execPath, ['-r', FAKE, CLI, 'run', '--data', d3], { stdio: ['ignore', 'pipe', 'pipe'] });
+    q.stdout.on('data', (d) => { saida += d; }); q.stderr.on('data', (d) => { saida += d; });
+    const f = new Promise((res) => q.on('exit', (code) => res(code)));
+    for (let i = 0; i < 120; i++) { try { s = JSON.parse(cli(d3, 'status', '--json').out); } catch { s = null; } if ((s && s.mounted) || q.exitCode !== null) break; await sleep(500); }
+    assert.ok(s && s.mounted, 'run did not mount:\n' + saida);
+    return { q, f };
+  };
+  let x = await rodar();
+  await fsp.writeFile(path.join(mnt, 'em-claro.txt'), 'must not leave this computer unencrypted').catch(() => {});
+  for (let i = 0; i < 40 && !/Upload refused/.test(saida); i++) await sleep(250);
+  assert.ok(/Upload refused: \/em-claro\.txt/.test(saida), 'locked computer must refuse the upload:\n' + saida);
+  assert.ok(!/Sent to Telegram: \/em-claro/.test(saida));
+  assert.ok(/ON but locked here/.test(cli(d3, 'status').out));
+  x.q.kill('SIGTERM'); assert.strictEqual(await x.f, 0);
+  assert.ok(!JSON.stringify(JSON.parse(fs.readFileSync(path.join(d3, 'indice.json'), 'utf8')).nodes).includes('em-claro'), 'nothing was stored');
+  r = cliFake(d3, 'unlock', '--password-file', arqNova);
+  assert.strictEqual(r.code, 0, r.out); assert.ok(/New uploads from here are encrypted/.test(r.out), r.out);
+  x = await rodar();                                      // no "encrypt on" on this computer: the account setting is enough
+  await fsp.writeFile(path.join(mnt, 'agora-sim.txt'), 'encrypted by account policy');
+  for (let i = 0; i < 40 && !/agora-sim\.txt .*encrypted\)/.test(saida); i++) await sleep(250);
+  assert.ok(/agora-sim\.txt .*encrypted\)/.test(saida), saida);
+  x.q.kill('SIGTERM'); assert.strictEqual(await x.f, 0);
+  console.log('OK: encryption is an account setting (locked computers cannot upload in clear; unlocked ones encrypt)');
 
   fs.rmSync(base, { recursive: true, force: true });
   console.log('\nALL TESTS PASSED');

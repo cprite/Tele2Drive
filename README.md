@@ -137,6 +137,9 @@ What it does and does not protect:
   in the Telegram app.
 - File and folder **names, sizes and dates are not hidden**: the index that holds them is saved in
   your channel unencrypted, and folder channels carry the folder's name.
+- The switch belongs to the **account**, not to one computer: once it is on, every computer signed
+  in to the account encrypts. A computer where the password was not entered yet refuses uploads
+  (it never sends them unencrypted) until you run `node cli.js unlock` there.
 - Files uploaded before turning it on stay as they were; copy them again to encrypt them.
 - The cipher (AES-CTR) keeps contents secret but does not detect tampering with the stored bytes.
 

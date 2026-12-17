@@ -306,6 +306,13 @@ class DriveServer {
     if (!parent || parent.type !== 'dir') { await this._readBody(req); res.writeHead(409); return res.end('Parent folder does not exist'); }
     const existing = this.index.get(p);
     if (existing && existing.type === 'dir') { await this._readBody(req); res.writeHead(405); return res.end(); }
+    // Encryption is on for the account and this computer has no key: refuse, never upload in clear.
+    if (this.ganchos.cifraBloqueada && this.ganchos.cifraBloqueada()) {
+      this.log('Upload refused:', p, '— encryption is on for this account and the password was not entered on this computer (Options > Encryption, or: node cli.js unlock).');
+      req.resume();
+      res.writeHead(403, { Connection: 'close' });
+      return res.end('Encryption password needed on this computer');
+    }
 
     // Envio direto: o que chega da unidade vai na hora para o Telegram, sem passar por arquivo no disco.
     // Arquivos acima de 1,9 GB viram várias mensagens (limite de 2 GB por arquivo do Telegram).

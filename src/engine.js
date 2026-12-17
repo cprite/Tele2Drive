@@ -133,10 +133,30 @@ class Engine {
     } catch {}
   }
 
+  /**
+   * Should new uploads be encrypted? The switch belongs to the ACCOUNT: it travels in the index
+   * (meta.cifra.ativa), so every computer follows it. Accounts from before this flag existed fall
+   * back to the per-computer setting.
+   */
+  _querCifrar() {
+    const c = this.index.meta.cifra;
+    return c && typeof c.ativa === 'boolean' ? c.ativa : !!this.config.cifrar;
+  }
+
+  /** Encryption is on for the account but this computer has no key yet: uploads must wait, never go in clear. */
+  _cifraBloqueada() { return this._querCifrar() && !(this.tg && this.tg.chave); }
+
+  _marcarCifraDaConta(ativa) {
+    const c = this.index.meta.cifra;
+    if (!c) return;
+    this.index.meta.cifra = { ...c, ativa: !!ativa, at: Date.now() }; // newest wins when computers merge
+    this.index.changed();
+  }
+
   _cifraInfo() {
     const cofre = this.index.meta.cifra;
     const temChave = !!(this.tg && this.tg.chave);
-    return { ligado: !!this.config.cifrar && temChave, existe: !!cofre, desbloqueada: temChave, precisaSenha: !!cofre && !temChave };
+    return { ligado: this._querCifrar() && temChave, existe: !!cofre, desbloqueada: temChave, precisaSenha: !!cofre && !temChave, bloqueado: this._cifraBloqueada() };
   }
 
   _guardarChave(k) {
@@ -161,7 +181,8 @@ class Engine {
     this._guardarChave(k);
     this.config.cifrar = true;
     this.saveConfig(this.config);
-    this.log('Encryption on: the next uploaded files are encrypted.');
+    this._marcarCifraDaConta(true);
+    this.log('Encryption on for this account: the next uploaded files are encrypted, from every computer.');
     this._emit();
     return this._cifraInfo();
   }
@@ -169,6 +190,7 @@ class Engine {
   desligarCifra() {
     this.config.cifrar = false;
     this.saveConfig(this.config);
+    this._marcarCifraDaConta(false);
     this.log('Encryption off for the next uploads (files already encrypted still open).');
     this._emit();
     return this._cifraInfo();
@@ -592,7 +614,7 @@ class Engine {
     const pa = this.pastas;
     this.server = new DriveServer({
       index: this.index, storage: this.tg, token: this.token, log: this.log, onActivity: () => this._emit(),
-      ganchos: { chaveCifra: () => (this.config.cifrar && this.tg && this.tg.chave) || null, podeAbrirCifrado: () => !!(this.tg && this.tg.chave), canalPara: (p) => pa.canalPara(p), aoCriarPasta: (p) => pa.aoCriarPasta(p), aoMover: (a, b, c) => pa.aoMover(a, b, c), antesDeApagar: (p) => pa.antesDeApagar(p), aoListar: (arqs) => { if (this.tg) this.tg.preaquecer(arqs); this.miniaturas.priorizar(arqs); } },
+      ganchos: { chaveCifra: () => (this._querCifrar() && this.tg && this.tg.chave) || null, cifraBloqueada: () => this._cifraBloqueada(), podeAbrirCifrado: () => !!(this.tg && this.tg.chave), canalPara: (p) => pa.canalPara(p), aoCriarPasta: (p) => pa.aoCriarPasta(p), aoMover: (a, b, c) => pa.aoMover(a, b, c), antesDeApagar: (p) => pa.antesDeApagar(p), aoListar: (arqs) => { if (this.tg) this.tg.preaquecer(arqs); this.miniaturas.priorizar(arqs); } },
     });
     await this.server.listen(0);
     this.log('Local server ready on port', this.server.port);
