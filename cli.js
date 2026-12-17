@@ -39,6 +39,7 @@ Options for "run" (remembered for next time):
                             cache:  copy finishes fast, upload continues in the background
   --cache-size <GB>         Limit of the upload cache in "cache" mode (default 10)
   --cache-dir <folder>      Where caches live (default: the data folder)
+  --no-mount                Do not mount a folder (no rclone/FUSE needed): a server for "put" only
 
 Everywhere:
   --data <folder>           Data folder (default ${pastaPadrao()}; or TELE2DRIVE_DATA)
@@ -226,6 +227,7 @@ async function cmdRun() {
   engine.mounter.onUnexpectedExit = (c) => { if (antes) antes(c); sair(1, 'The drive went away: exiting.'); };
   engine.onServer = (s) => { try { fs.writeFileSync(arqServidor, JSON.stringify(s), { mode: 0o600 }); } catch {} };
   engine.onLoggedIn = () => {
+    if (opt['no-mount']) { engine.log('Running without a mounted folder (--no-mount): use "node cli.js put" to upload.'); gravarStatus(engine.state(), true); return; }
     engine.mount().then(() => gravarStatus(engine.state(), true)).catch((e) => sair(1, 'Could not mount: ' + e.message + (/not empty|mount point/.test(e.message) ? '  (use: node cli.js run --mount-point <empty folder>)' : '')));
   };
   const ok = await engine.resume(); // waits for the network for as long as it takes
@@ -283,7 +285,7 @@ function cmdStatus() {
   }
   if (opt.json) { console.log(JSON.stringify({ running: true, ...s })); return; }
   const gb = (n) => (n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : (n / 1048576).toFixed(1) + ' MB');
-  const nomes = { reconectando: s.semRede ? 'waiting for the network' : 'connecting', conectado: 'connected, not mounted', montado: 'mounted', desconectado: 'signed out' };
+  const nomes = { reconectando: s.semRede ? 'waiting for the network' : 'connecting', conectado: 'connected, no folder mounted', montado: 'mounted', desconectado: 'signed out' };
   console.log(`Running (pid ${s.pid}) — ${nomes[s.status] || s.status}`);
   if (s.user) console.log(`  account:     ${s.user.name || s.user.phone || '?'}`);
   if (s.mounted) console.log(`  drive:       ${s.mounted.path} (${s.mounted.via}, ${s.modoEnvio === 'cache' ? 'disk cache' : 'direct upload'})`);

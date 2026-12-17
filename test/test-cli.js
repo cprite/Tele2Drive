@@ -117,6 +117,25 @@ const cli = (dir, ...args) => { const r = spawnSync(process.execPath, [CLI, ...a
   assert.strictEqual(cli(d3, 'status').code, 3);
   console.log('OK: SIGTERM unmounts and exits cleanly');
 
+  // ---------- server only (no rclone, no FUSE): what a container needs
+  {
+    const d5 = path.join(base, 'd5');
+    new ConfigStore(d5).save({ apiId: '1234567', apiHash: 'c'.repeat(32), session: 'SESSAO-FALSA' });
+    let o5 = '';
+    const q = spawn(process.execPath, ['-r', FAKE, CLI, 'run', '--no-mount', '--data', d5], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PATH: '/nonexistent' } });
+    q.stdout.on('data', (d) => { o5 += d; }); q.stderr.on('data', (d) => { o5 += d; });
+    const f5 = new Promise((res) => q.on('exit', (code) => res(code)));
+    for (let i = 0; i < 60 && !fs.existsSync(path.join(d5, 'server.json')) && q.exitCode === null; i++) await sleep(250);
+    for (let i = 0; i < 40; i++) { try { s = JSON.parse(cli(d5, 'status', '--json').out); } catch { s = null; } if (s && s.status === 'conectado') break; await sleep(250); }
+    assert.ok(s && s.running && s.status === 'conectado' && !s.mounted, 'server-only run:\n' + o5);
+    const rp5 = spawnSync(process.execPath, [CLI, 'put', '/Remoto/a.bin', '--data', d5], { input: Buffer.alloc(700000, 3), encoding: 'buffer' });
+    assert.strictEqual(rp5.status, 0, String(rp5.stderr));
+    for (let i = 0; i < 20; i++) { s = JSON.parse(cli(d5, 'status', '--json').out); if (s.stats.files === 1) break; await sleep(250); }
+    assert.strictEqual(s.stats.files, 1);
+    q.kill('SIGTERM'); assert.strictEqual(await f5, 0);
+    console.log('OK: run --no-mount serves "put" without rclone or FUSE');
+  }
+
   // ---------- encryption password
   const cliFake = (dir, ...args) => { const r = spawnSync(process.execPath, ['-r', FAKE, CLI, ...args, '--data', dir], { encoding: 'utf8' }); return { code: r.status, out: r.stdout + r.stderr }; };
   const arqSenha = path.join(base, 'senha.txt'), arqNova = path.join(base, 'nova.txt');
