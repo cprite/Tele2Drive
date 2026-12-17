@@ -346,7 +346,7 @@ class Mounter {
     });
     this.proc = proc;
     let lastErr = '';
-    const RUIDO = /can't change size without --vfs-cache-mode|is recommended for this remote|symlinks not supported|have no hashes in common|--vfs-cache-mode writes or full is recommended/i;
+    const RUIDO = /can't change size without --vfs-cache-mode|is recommended for this remote|symlinks not supported|have no hashes in common|--vfs-cache-mode writes or full is recommended|failing create to indicate lack of support for 'exclusive' mode/i;
     const onData = (d) => { for (const s of d.toString().split(/\r?\n/).map((x) => x.trim()).filter(Boolean)) { if (RUIDO.test(s)) continue; lastErr = s; this.log('[rclone]', s); } };
     proc.stdout.on('data', onData);
     proc.stderr.on('data', onData);
