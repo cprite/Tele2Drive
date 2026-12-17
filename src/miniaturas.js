@@ -88,6 +88,7 @@ class Miniaturas {
   }
 
   iniciar(atraso = 45000) {
+    if (process.platform !== 'win32') return; // uses the Windows shell thumbnail cache; other systems build theirs on demand
     if (this.ativo) return;
     this.ativo = true;
     clearTimeout(this._t1);

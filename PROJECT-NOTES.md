@@ -159,3 +159,27 @@ download click, skip click).
   must be downloaded again on a fresh clone.
 - The embedded key stays extractable from the .exe (XOR obfuscation). If this build is ever shared,
   build a variant without `src/chave-api.dat` so each user must enter their own key.
+
+## Linux / macOS port (branch `linux-macos`)
+
+Everything Windows-specific sat in four places; the Telegram, index, sync and WebDAV code was
+already portable.
+
+- `src/mount.js` — platform backends. Windows path unchanged. POSIX: `rclone mount` (FUSE) into a
+  folder, macOS falls back to `rclone nfsmount`. Mount state comes from `/proc/self/mounts` /
+  `/sbin/mount`, never from a stat on the mounted folder (this process serves it). `mounter.letter`
+  holds the folder on POSIX (still the "is mounted" flag), `mounter.root` is what to open.
+- `src/webdav.js` — `lixoApple` (default on for darwin): Finder junk served from memory.
+- `src/miniaturas.js` — no-op outside Windows.
+- `main.js` — rclone lookup (`localizarRclone`), PNG icon, tray/close behaviour per platform,
+  XDG autostart on Linux, keyring check (`basic_text` backend is not trusted), mount-folder picker.
+- Renderer — `state.plataforma` switches the letter selector for a folder row and hides the
+  Windows-only options (`.so-windows`).
+- `build/fetch-rclone.js`, `linux`/`mac` sections in `package.json`.
+
+Tests: `test/test-drive.js` now mounts for real on all three systems; `test/test-posix.js` covers
+junk files, the non-empty-folder refusal and stale-mount recovery. `test/test-icones.js` skips its
+Windows-shell part elsewhere.
+
+Verified on Linux arm64 (Raspberry Pi OS, rclone 1.76.1, fuse3). **The macOS path has not been run
+on a Mac yet.**

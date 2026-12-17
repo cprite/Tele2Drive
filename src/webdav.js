@@ -18,6 +18,13 @@ const hrefOf = (p, isDir) => {
 
 const MIME = { '.txt': 'text/plain', '.html': 'text/html', '.json': 'application/json', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.mp3': 'audio/mpeg', '.pdf': 'application/pdf', '.zip': 'application/zip' };
 
+// Files that macOS writes into every folder it touches (.DS_Store, AppleDouble "._name", Spotlight and
+// Trash folders). On a Mac each one would become a Telegram message, so they are kept in memory only:
+// Finder is happy, and nothing is uploaded. They vanish when the app closes.
+const LIXO_APPLE = /^(\.DS_Store|\._.*|\.Spotlight-V100|\.Trashes|\.fseventsd|\.TemporaryItems|\.apdisk|\.metadata_never_index(_unless_rootfs)?|\.com\.apple\.timemachine\.donotpresent)$/;
+const eLixoApple = (p) => p.split('/').some((s) => LIXO_APPLE.test(s));
+const LIXO_MAX_ARQ = 4 * 1024 * 1024, LIXO_MAX_ITENS = 2000;
+
 const tagParte = (x) => (x.chat ? `${x.chat.type[0]}${x.chat.id || ''}.${x.msgId}` : x.msgId);
 
 class DriveServer {
@@ -28,7 +35,9 @@ class DriveServer {
    * @param {string} [o.tmpDir] (não usado: o envio é direto, sem arquivo temporário)
    * @param {string} [o.token]  token Bearer exigido (rclone envia)
    */
-  constructor({ index, storage, tmpDir, token, log, onActivity, ganchos }) {
+  constructor({ index, storage, tmpDir, token, log, onActivity, ganchos, lixoApple }) {
+    this.lixoApple = lixoApple === undefined ? process.platform === 'darwin' : !!lixoApple;
+    this.lixo = new Map(); // path -> { data: Buffer, mtime }
     this.index = index;
     this.ganchos = ganchos || {}; // canalPara, aoCriarPasta, aoMover, antesDeApagar (pastas = canais)
     this.storage = storage;
@@ -86,6 +95,7 @@ class DriveServer {
     const p = this._pathOf(req);
     res.setHeader('DAV', '1,2');
     res.setHeader('MS-Author-Via', 'DAV');
+    if (this.lixoApple && eLixoApple(p) && !this.index.get(p)) return this._lixo(req, res, p);
     switch (req.method) {
       case 'OPTIONS':
         res.writeHead(200, { Allow: 'OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, MOVE, COPY, LOCK, UNLOCK' });
@@ -97,6 +107,63 @@ class DriveServer {
       case 'DELETE': return this._delete(req, res, p);
       case 'MKCOL': return this._mkcol(req, res, p);
       case 'MOVE': case 'COPY': return this._moveCopy(req, res, p);
+      case 'LOCK': return this._lock(req, res, p);
+      case 'UNLOCK': res.writeHead(204); return res.end();
+      default: res.writeHead(405); return res.end();
+    }
+  }
+
+  /** macOS junk (see LIXO_APPLE): served from memory, never sent to Telegram. */
+  async _lixo(req, res, p) {
+    const item = this.lixo.get(p);
+    const no = (l) => ({ type: 'file', path: p, size: l.data.length, mtime: l.mtime, parts: [] });
+    switch (req.method) {
+      case 'PUT': {
+        const ch = []; let n = 0;
+        for await (const c of req) { n += c.length; if (n <= LIXO_MAX_ARQ) ch.push(c); }
+        if (n > LIXO_MAX_ARQ) { res.writeHead(507); return res.end(); }
+        this.lixo.delete(p);
+        if (this.lixo.size >= LIXO_MAX_ITENS) this.lixo.delete(this.lixo.keys().next().value);
+        this.lixo.set(p, { data: Buffer.concat(ch), mtime: Date.now() });
+        res.writeHead(item ? 204 : 201); return res.end();
+      }
+      case 'GET': case 'HEAD': {
+        if (!item) { res.writeHead(404); return res.end(); }
+        const size = item.data.length;
+        let start = 0, end = size - 1, status = 200;
+        const m = size > 0 && /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');
+        if (m) {
+          if (m[1] === '') start = Math.max(size - Number(m[2]), 0);
+          else { start = Number(m[1]); if (m[2] !== '') end = Math.min(Number(m[2]), size - 1); }
+          if (start >= size || start > end) { res.writeHead(416, { 'Content-Range': `bytes */${size}` }); return res.end(); }
+          status = 206;
+        }
+        const h = { 'Content-Type': 'application/octet-stream', 'Content-Length': size === 0 ? 0 : end - start + 1, 'Accept-Ranges': 'bytes', 'Last-Modified': new Date(item.mtime).toUTCString() };
+        if (status === 206) h['Content-Range'] = `bytes ${start}-${end}/${size}`;
+        res.writeHead(status, h);
+        return res.end(req.method === 'HEAD' || size === 0 ? undefined : item.data.subarray(start, end + 1));
+      }
+      case 'PROPFIND': case 'PROPPATCH': {
+        await this._readBody(req);
+        if (!item) { res.writeHead(404); return res.end(); }
+        res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' });
+        return res.end(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">${this._propXml(no(item))}</D:multistatus>`);
+      }
+      case 'DELETE': {
+        for (const k of [...this.lixo.keys()]) if (k === p || k.startsWith(p + '/')) this.lixo.delete(k);
+        res.writeHead(204); return res.end();
+      }
+      case 'MOVE': case 'COPY': {
+        let dest;
+        try { dest = norm(decodeURIComponent(new URL(req.headers.destination, 'http://x').pathname)); } catch { res.writeHead(400); return res.end(); }
+        if (!item) { res.writeHead(404); return res.end(); }
+        if (!eLixoApple(dest) || this.index.get(dest)) { res.writeHead(403); return res.end(); }
+        const existia = this.lixo.has(dest);
+        this.lixo.set(dest, { data: item.data, mtime: item.mtime });
+        if (req.method === 'MOVE') this.lixo.delete(p);
+        res.writeHead(existia ? 204 : 201); return res.end();
+      }
+      case 'MKCOL': await this._readBody(req); res.writeHead(403); return res.end(); // .Trashes, .Spotlight-V100...
       case 'LOCK': return this._lock(req, res, p);
       case 'UNLOCK': res.writeHead(204); return res.end();
       default: res.writeHead(405); return res.end();
@@ -137,6 +204,7 @@ class DriveServer {
     if (depth > 0 && node.type === 'dir') {
       const filhos = this.index.list(p);
       for (const c of filhos) xml += this._propXml(c);
+      for (const [lp, l] of this.lixo) if (parentOf(lp) === node.path) xml += this._propXml({ type: 'file', path: lp, size: l.data.length, mtime: l.mtime, parts: [] });
       if (this.ganchos.aoListar) { try { this.ganchos.aoListar(filhos.filter((c) => c.type === 'file')); } catch {} }
     }
     xml += '</D:multistatus>';

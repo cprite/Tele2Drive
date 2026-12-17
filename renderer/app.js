@@ -3,6 +3,8 @@ const $ = (id) => document.getElementById(id);
 const api = window.api;
 let estado = null;
 let telaAtual = 'unidade';
+let plataforma = 'win32';   // filled from the state: win32 | linux | darwin
+let pontoEscolhido = '';    // Linux/macOS: folder picked for the next mount
 let aba = 'qr';
 let qrPedido = false;
 let editandoChave = false;   // public build: user asked to change the key from the login screen
@@ -83,8 +85,19 @@ function render(s) {
   // drive panel
   const m = s.mounted;
   $('disco').classList.toggle('montado', !!m);
-  $('discoTitulo').textContent = m ? `Tele2Drive (${m.letter}:)` : 'Tele2Drive';
-  $('discoSub').textContent = m ? 'Mounted — open it in File Explorer like a normal drive' : (logado ? 'Ready to mount' : 'Disconnected');
+  // Windows: a drive letter. Linux/macOS: a folder (~/Tele2Drive unless changed).
+  const so = s.plataforma || 'win32', eWin = so === 'win32', eMac = so === 'darwin';
+  const gerenciador = eWin ? 'File Explorer' : eMac ? 'Finder' : 'your file manager';
+  document.body.classList.toggle('nao-windows', !eWin);
+  $('discoTitulo').textContent = m && eWin ? `Tele2Drive (${m.letter}:)` : 'Tele2Drive';
+  $('discoSub').textContent = m ? (eWin ? 'Mounted — open it in File Explorer like a normal drive' : `Mounted at ${m.path} — open it in ${gerenciador} like a normal folder`) : (logado ? 'Ready to mount' : 'Disconnected');
+  $('lblLetra').classList.toggle('oculto', !eWin);
+  $('lblPonto').classList.toggle('oculto', eWin || !!m);
+  $('ponto').textContent = pontoEscolhido || s.mountPoint || '';
+  $('ponto').title = $('ponto').textContent;
+  $('btAbrir').textContent = eWin ? 'Open in Explorer' : eMac ? 'Open in Finder' : 'Open folder';
+  $('txtAutoStart').textContent = eWin ? 'Start with Windows (minimized to the tray)' : eMac ? 'Start when I log in to this Mac (in the background)' : 'Start when I log in (minimized)';
+  plataforma = so;
   $('discoUso').textContent = `${fmt(s.stats.bytes)} used · unlimited space`;
   $('btMontar').classList.toggle('oculto', !!m);
   $('btAbrir').classList.toggle('oculto', !m);
@@ -101,8 +114,15 @@ function render(s) {
   $('nArq').textContent = s.stats.files.toLocaleString('en-US');
   $('nPastas').textContent = s.stats.dirs.toLocaleString('en-US');
   $('nUso').textContent = fmt(s.stats.bytes);
-  $('nModo').textContent = m ? (m.mode === 'rclone' ? 'Full' : 'Native') : '—';
-  $('avisoWinfsp').classList.toggle('oculto', s.winfsp);
+  $('nModo').textContent = m ? (m.mode === 'rclone' ? (m.via === 'nfs' ? 'Full (NFS)' : 'Full') : 'Native') : '—';
+  if (eWin) $('avisoWinfsp').classList.toggle('oculto', s.winfsp);
+  else {
+    // Linux: FUSE is required. Both: rclone must be bundled or installed.
+    const falta = !s.rclone ? `rclone was not found, so the drive cannot be mounted. Install it (${eMac ? 'brew install rclone' : 'sudo apt install rclone'}, or the download at rclone.org) and reopen Tele2Drive.` : (s.fuse && !s.fuse.ok ? s.fuse.dica : '');
+    $('avisoWinfsp').classList.toggle('oculto', !falta);
+    $('txtWinfsp').textContent = falta;
+    $('btWinfsp').classList.add('oculto');
+  }
   if (s.channel) $('nomeCanal').textContent = s.channel.title;
   const mi = s.miniaturas;
   $('infoMiniaturas').textContent = !mi || !mi.ligado ? 'Off.' : !s.mounted ? 'Starts when the drive is mounted.'
@@ -181,9 +201,11 @@ for (const [inp, bt] of [['tel', 'btCodigo'], ['cod', 'btEntrar'], ['senha', 'bt
 
 $('btMontar').onclick = async () => {
   toast('Mounting the drive...');
-  if (await chamar($('btMontar'), 'montar', $('letra').value)) toast('Drive mounted! Open File Explorer.');
+  const eWin = plataforma === 'win32';
+  if (await chamar($('btMontar'), 'montar', eWin ? $('letra').value : (pontoEscolhido || undefined))) { pontoEscolhido = ''; toast(eWin ? 'Drive mounted! Open File Explorer.' : 'Drive mounted!'); }
 };
 $('btAbrir').onclick = () => api.abrirUnidade();
+$('btPonto').onclick = async () => { const p = await chamar($('btPonto'), 'escolherPontoMontagem'); if (p) { pontoEscolhido = p; $('ponto').textContent = p; } };
 $('btOutraConta').onclick = () => { qrPedido = false; api.pararReconexao(); };
 $('btWinfsp').onclick = async () => { toast('Installing WinFsp... confirm the Windows prompt.'); if (await chamar($('btWinfsp'), 'instalarWinfsp')) toast('WinFsp installed! The drive now accepts files of any size.'); };
 $('btDesmontar').onclick = () => chamar($('btDesmontar'), 'desmontar');

@@ -142,3 +142,9 @@ details summary { cursor: pointer; color: var(--azul); font-size: 13px; margin-b
 #avisoWinfsp span { flex: 1 1 320px; }
 #listaPastas .conv { cursor: default; }
 #listaPastas button { padding: 6px 12px; font-size: 12px; }
+
+/* Linux / macOS: the drive is a folder, not a letter */
+.ponto { display: flex; align-items: center; gap: 8px; font-size: 12px; max-width: 320px; }
+.ponto code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; }
+.ponto button { padding: 6px 10px; font-size: 12px; }
+body.nao-windows .so-windows { display: none !important; }

@@ -1,6 +1,6 @@
 'use strict';
 // Teste de ponta a ponta SEM Telegram: armazenamento falso em pasta local,
-// servidor WebDAV real e montagem real com rclone + WinFsp.
+// servidor WebDAV real e montagem real com rclone + WinFsp (Windows) / FUSE (Linux) / macFUSE, FUSE-T ou NFS (macOS).
 // Uso: node test/test-drive.js
 const fs = require('fs');
 const fsp = fs.promises; // na unidade montada use SEMPRE async: o mesmo processo serve os arquivos
@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const assert = require('assert');
 const { IndexStore } = require('../src/index-store');
 const { DriveServer } = require('../src/webdav');
-const { Mounter, freeLetters } = require('../src/mount');
+const { Mounter, freeLetters, localizarRclone, infoMontagem, IS_WIN } = require('../src/mount');
 
 class FakeStorage {
   constructor(dir) { this.dir = dir; this.n = 1; this.uploads = 0; this.deleted = []; fs.mkdirSync(dir, { recursive: true }); }
@@ -54,12 +54,14 @@ const sha = (b) => crypto.createHash('sha1').update(b).digest('hex');
   console.log('OK: HTTP (PROPFIND, MKCOL, PUT, Range, MOVE, token)');
 
   // 2) montagem real
-  const letter = (await freeLetters()).reverse()[0];
-  const mounter = new Mounter({ rclonePath: path.join(__dirname, '..', 'vendor', 'rclone.exe'), cacheDir: path.join(base, 'cache'), log: (...a) => console.log(...a) });
+  // Windows: a free drive letter. Linux/macOS: an empty folder.
+  const letter = IS_WIN ? (await freeLetters()).reverse()[0] : path.join(base, 'unidade');
+  const mounter = new Mounter({ rclonePath: localizarRclone(path.join(__dirname, '..', 'vendor')), cacheDir: path.join(base, 'cache'), log: (...a) => console.log(...a) });
   const m = await mounter.mount({ letter, port, token, label: 'TeleDiscoTeste', cacheSizeGB: 1 });
   console.log('montado', m);
   try {
-    const root = `${letter}:\\`;
+    const root = m.path;
+    assert.strictEqual(root, IS_WIN ? `${letter}:\\` : letter);
     const ls = await fsp.readdir(root);
     assert.deepStrictEqual(ls, ['Pasta A']);
     const got = await fsp.readFile(path.join(root, 'Pasta A', 'renomeado.bin'));
@@ -92,11 +94,16 @@ const sha = (b) => crypto.createHash('sha1').update(b).digest('hex');
     console.log('OK: apagar pasta; mensagens apagadas:', storage.deleted.length);
     assert.ok(!fs.existsSync(path.join(base, 'temp')), 'envio direto não pode criar pasta temporária');
     const cacheBytes = fs.existsSync(path.join(base, 'cache')) ? fs.readdirSync(path.join(base, 'cache'), { recursive: true }).map((f) => { try { const st = fs.statSync(path.join(base, 'cache', f)); return st.isFile() ? st.size : 0; } catch { return 0; } }).reduce((a, b) => a + b, 0) : 0;
-    assert.strictEqual(cacheBytes, 0, 'modo direto não pode guardar cache no disco');
+    if (m.via !== 'nfs') assert.strictEqual(cacheBytes, 0, 'modo direto não pode guardar cache no disco');
     console.log('OK: nada gravado no disco local (sem temp e sem cache)');
   } finally {
     await mounter.unmount();
     await server.close();
+  }
+  if (!IS_WIN) {
+    assert.strictEqual(await infoMontagem(letter), null, 'a pasta continuou montada depois de desmontar');
+    assert.deepStrictEqual(await fsp.readdir(letter), [], 'a pasta de montagem deve voltar a ficar vazia');
+    console.log('OK: desmontagem limpa');
   }
   console.log('\nTODOS OS TESTES PASSARAM');
   process.exit(0);

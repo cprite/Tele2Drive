@@ -12,6 +12,8 @@ TeleDisco-dados/
 # binários de apoio (baixar: veja "Compilar a partir do código" no README)
 vendor/rclone.exe
 vendor/winfsp.msi
+vendor/linux-*/
+vendor/mac-*/
 
 # material do artigo do site (imagens grandes e prints de trabalho)
 artigo/

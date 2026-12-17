@@ -5,7 +5,7 @@
 <h1 align="center">Tele2Drive</h1>
 
 <p align="center">
-  <b>Turn Telegram into an unlimited drive on Windows.</b><br>
+  <b>Turn Telegram into an unlimited drive on Windows, Linux and macOS.</b><br>
   A drive letter in File Explorer (e.g. <code>T:</code>) with everything stored in a private channel of your own Telegram account.
 </p>
 
@@ -38,6 +38,49 @@ automatically in your own account.
 Telegram does not limit how much you store in total, only the size of a single file (2 GB).
 Tele2Drive splits larger files into parts automatically, so from your side it is **unlimited
 space with no file-size limit**.
+
+## Linux and macOS
+
+This branch also runs on Linux and macOS. The drive shows up as a **folder** (`~/Tele2Drive` by
+default, changeable on the Drive screen) instead of a drive letter.
+
+| | Linux | macOS |
+|---|---|---|
+| Needs | `fuse3` (`sudo apt install fuse3`, `dnf install fuse3`, `pacman -S fuse3`) | nothing; [macFUSE](https://macfuse.github.io) or [FUSE-T](https://www.fuse-t.org) optional |
+| How it mounts | rclone + FUSE | rclone + macFUSE/FUSE-T when installed, otherwise rclone's built-in NFS mode |
+| rclone | bundled in the package, or a system-wide `rclone` | same |
+| Saved login | desktop keyring (falls back to a local key file) | Keychain |
+| Start at login | `~/.config/autostart/tele2drive.desktop` | Login Items |
+
+Run from source:
+
+```bash
+npm install
+node node_modules/electron/install.js   # only if the electron binary is missing
+npm run fetch-rclone                    # official rclone for this machine -> vendor/<os>-<arch>/
+npm start
+```
+
+Build packages (on the target system; a Mac build needs a Mac):
+
+```bash
+npm run dist:linux    # AppImage + .deb   (dist:linux:public = without the embedded app key)
+npm run dist:mac      # .dmg + .zip       (dist:mac:public)
+```
+
+For another architecture: `node build/fetch-rclone.js --platform=darwin --arch=x64`.
+
+Differences from Windows:
+
+- The mount folder must be empty. A mount left behind by a crash is detected and cleaned up on the
+  next mount.
+- macOS without macFUSE/FUSE-T uses NFS mode, which always goes through the disk cache (the
+  "direct upload" option needs FUSE).
+- On macOS, Finder's `.DS_Store` and `._name` files are kept in memory and never uploaded.
+- The background icon/thumbnail preloader is Windows-only (it drives the Windows thumbnail cache).
+- Linux: closing the window minimizes it instead of hiding it to the tray, because not every
+  desktop shows tray icons.
+- The macOS build is unsigned: the first launch needs right-click → Open.
 
 ## Download
 

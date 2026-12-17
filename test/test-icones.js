@@ -28,6 +28,17 @@ const EXE = path.join(process.env.SystemRoot || 'C:\\Windows', 'regedit.exe');
   assert.strictEqual(maxSimult, 4, 'leitura contínua (cópia) acelera para 4 em paralelo');
   console.log('OK: ler o começo baixa 1-2 pedaços; cópia continua em 4 paralelos');
 
+  if (process.platform !== 'win32') {
+    // The rest needs a real Windows program (regedit.exe) and the Windows shell thumbnail cache.
+    const { Miniaturas: Mini } = require('../src/miniaturas');
+    const mm = new Mini({ dir: os.tmpdir(), index: { nodes: new Map() }, letra: () => '/tmp' });
+    mm.iniciar(0);
+    assert.strictEqual(mm.ativo, false, 'the thumbnail preloader is Windows-only');
+    console.log('OK: thumbnail preloader stays off outside Windows (remaining checks are Windows-only, skipped)');
+    console.log('TUDO OK');
+    process.exit(0);
+  }
+
   // ---------- região dos ícones de um .exe de verdade ----------
   const exe = fs.readFileSync(EXE);
   const r = regiaoIconesPE(exe.subarray(0, MB));
