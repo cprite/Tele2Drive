@@ -398,6 +398,12 @@ Put the restic password in the file `restic-password` in the same folder (readab
     node cli.js backup-run                          # run all jobs once, now
     node cli.js service install-backup --at 13:00   # every day (LaunchAgent on macOS, systemd timer on Linux)
 
+To be told when a backup does not finish, add a webhook address to `backup.json` (Discord: channel settings >
+Integrations > Webhooks): `"alert_webhook": "https://discord.com/api/webhooks/..."`. A message is posted when a
+job still fails after its tries, when the run is stopped (logout, shutdown), and, at the next run, when the
+previous one was cut short without a chance to report (kill, crash, power loss). An alert that cannot be sent
+is kept and sent by the next run. Nothing is posted when all goes well.
+
 A job that fails is tried three times, a minute apart. Output goes to `backup.log` in the data folder. A Mac
 that is asleep at the set time runs the backup at the next wake. On macOS the scheduled job runs outside
 Terminal, so `node` itself needs Full Disk Access (System Settings > Privacy & Security), or protected folders

@@ -312,33 +312,94 @@ function lerTrabalhos() {
   return jobs;
 }
 
+/** Post one line to the webhook of backup.json ("alert_webhook": Discord, Slack-compatible {content, text}). Never throws. */
+function avisar(url, texto, prazo = 10000) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(url); } catch { return resolve(false); }
+    const corpo = Buffer.from(JSON.stringify({ content: texto, text: texto }));
+    const req = require(u.protocol === 'http:' ? 'http' : 'https').request(u, { method: 'POST', timeout: prazo, headers: { 'content-type': 'application/json', 'content-length': corpo.length } }, (res) => {
+      res.resume(); res.on('end', () => resolve(res.statusCode >= 200 && res.statusCode < 300));
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve(false));
+    req.end(corpo);
+  });
+}
+
 async function cmdBackupRun() {
   const { spawn } = require('child_process');
-  const jobs = lerTrabalhos();
-  if (!process.env.RESTIC_PASSWORD_FILE && !process.env.RESTIC_PASSWORD && !process.env.RESTIC_PASSWORD_COMMAND && !fs.existsSync(path.join(dataDir, 'restic-password'))) {
-    morrer(`No restic password for an unattended run. Put it in ${path.join(dataDir, 'restic-password')} (readable only by you).`);
-  }
   const hora = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const maquina = os.hostname().split('.')[0];
+  const arqPendente = path.join(dataDir, 'backup-alerts-pending.txt'), arqMarca = path.join(dataDir, 'backup-running.json');
+  let webhook = null;
+  try { webhook = JSON.parse(fs.readFileSync(path.join(dataDir, 'backup.json'), 'utf8')).alert_webhook || null; } catch {}
+  // an alert that cannot be sent now (no network) is kept and sent by the next run
+  const alerta = async (texto, tentativas = 3) => {
+    const linha = `Tele2Drive backup on ${maquina}: ${texto}`;
+    console.log(`[${hora()}] ALERT: ${texto}`);
+    if (!webhook) return;
+    for (let t = 0; t < tentativas; t++) {
+      if (await avisar(webhook, linha)) return;
+      if (t < tentativas - 1) await new Promise((r) => setTimeout(r, Number(process.env.TELE2DRIVE_ALERT_WAIT_MS) || 20000));
+    }
+    try { fs.appendFileSync(arqPendente, `${linha} (reported late; happened ${hora()} UTC)\n`); } catch {}
+    console.log(`[${hora()}] the alert could not be sent; kept for the next run`);
+  };
+  const sair = async (code, texto, n) => { if (texto) await alerta(texto, n); try { fs.rmSync(arqMarca, { force: true }); } catch {} process.exit(code); };
+
+  // a run that is still going: leave it alone. A marker without its process: that run was cut short.
+  try {
+    const m = JSON.parse(fs.readFileSync(arqMarca, 'utf8'));
+    let vivo = false;
+    try { process.kill(m.pid, 0); vivo = m.pid !== process.pid; } catch (e) { vivo = e.code === 'EPERM'; }
+    if (vivo) { console.log(`[${hora()}] another backup run (pid ${m.pid}) is still going; not starting a second one`); process.exit(0); }
+    await alerta(`the run started ${m.started} UTC never finished (killed, crash, power loss or shutdown)${m.job ? ` while backing up ${m.job}` : ''}.`);
+  } catch {}
+  if (webhook) {
+    try {
+      const antigos = fs.readFileSync(arqPendente, 'utf8').split('\n').filter(Boolean);
+      if (antigos.length && await avisar(webhook, antigos.join('\n').slice(0, 1900))) fs.rmSync(arqPendente, { force: true });
+    } catch {}
+  }
+  const marcar = (job) => { try { fs.writeFileSync(arqMarca, JSON.stringify({ pid: process.pid, started: hora(), job })); } catch {} };
+  marcar(null);
+
+  let jobs;
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(dataDir, 'backup.json'), 'utf8'));
+    if (!cfg || !Array.isArray(cfg.jobs)) throw new Error('no "jobs"');
+  } catch (e) { console.error(`Cannot use ${path.join(dataDir, 'backup.json')}: ${e.message}`); await sair(1, `not started: backup.json is missing or broken (${e.message}).`); }
+  jobs = lerTrabalhos();
+  if (!process.env.RESTIC_PASSWORD_FILE && !process.env.RESTIC_PASSWORD && !process.env.RESTIC_PASSWORD_COMMAND && !fs.existsSync(path.join(dataDir, 'restic-password'))) {
+    console.error(`No restic password for an unattended run. Put it in ${path.join(dataDir, 'restic-password')} (readable only by you).`);
+    await sair(1, 'not started: the file restic-password is missing.');
+  }
   const tentativas = Number(process.env.TELE2DRIVE_BACKUP_TRIES) || 3, pausa = Number(process.env.TELE2DRIVE_BACKUP_WAIT_MS) || 60000;
   const base = [path.resolve(__filename), ...(opt.data ? ['--data', dataDir] : []), ...(opt.folder ? ['--folder', String(opt.folder)] : []), 'restic', 'backup'];
-  let filho = null, parar = false, falhas = 0;
-  for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { parar = true; try { if (filho) filho.kill(s); } catch {} });
+  let filho = null, parar = null, acordar = null;
+  const falhas = [];
+  for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, () => { parar = parar || s; try { if (filho) filho.kill(s === 'SIGHUP' ? 'SIGTERM' : s); } catch {} if (acordar) acordar(); });
   for (const j of jobs) {
+    const nome = j.paths.join(' ');
     let code = 1;
+    marcar(nome);
     for (let t = 1; t <= tentativas && !parar; t++) {
-      console.log(`[${hora()}] backup ${j.paths.join(' ')}${t > 1 ? ` (try ${t})` : ''}`);
+      console.log(`[${hora()}] backup ${nome}${t > 1 ? ` (try ${t})` : ''}`);
       filho = spawn(process.execPath, [...base, ...j.args, ...j.paths], { stdio: ['ignore', 'inherit', 'inherit'] });
       code = await new Promise((r) => filho.on('exit', (c) => r(c == null ? 130 : c)));
       filho = null;
       if (code === 0 || code === 3 || parar) break;
       console.log(`[${hora()}] failed with code ${code}${t < tentativas ? `; trying again in ${Math.round(pausa / 1000)} s` : ''}`);
-      if (t < tentativas) await new Promise((r) => setTimeout(r, pausa));
+      if (t < tentativas) await new Promise((r) => { acordar = r; setTimeout(r, pausa); });
+      acordar = null;
     }
-    if (parar) { console.log(`[${hora()}] stopped`); process.exit(130); }
-    console.log(`[${hora()}] ${code === 0 ? 'done' : code === 3 ? 'done, some files could not be read' : 'FAILED'}: ${j.paths.join(' ')}`);
-    if (code !== 0 && code !== 3) falhas++;
+    if (parar) { console.log(`[${hora()}] stopped`); await sair(130, `stopped by ${parar} while backing up ${nome} (logout, shutdown or a manual stop). This snapshot was not saved.`, 1); }
+    console.log(`[${hora()}] ${code === 0 ? 'done' : code === 3 ? 'done, some files could not be read' : 'FAILED'}: ${nome}`);
+    if (code !== 0 && code !== 3) falhas.push(`${nome} (restic exit code ${code})`);
   }
-  process.exit(falhas ? 1 : 0);
+  if (falhas.length) await sair(1, `FAILED after ${tentativas} tries: ${falhas.join('; ')}. Log: ${path.join(dataDir, 'backup.log')}`);
+  await sair(0);
 }
 
 async function cmdPut() {
