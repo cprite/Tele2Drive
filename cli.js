@@ -23,6 +23,11 @@ Usage: node cli.js <command> [options]
   status                    What the running "run" process is doing
   put <drive path>          Upload standard input straight to Telegram as one file, no local copy:
                               tar -c dir | zstd | node cli.js put /backups/dir.tar.zst
+  restic <restic args...>   Run restic (snapshot backups) against a folder of the running drive:
+                              node cli.js restic init
+                              node cli.js restic backup ~/Documents
+                              node cli.js restic snapshots   |   restic restore latest --target ~/restored
+                            --folder NAME before "restic" picks the drive folder (default: restic-<this computer>)
   speedtest                 Measure this computer's upload/download speed to Telegram (drive stopped)
   encrypt on                Encrypt every new upload with a password (AES-256, done on this computer)
   encrypt off               Stop encrypting new uploads (encrypted files still open)
@@ -53,9 +58,11 @@ Everywhere:
 // ---------- arguments
 const argv = process.argv.slice(2);
 const pos = [], opt = {};
-const COM_VALOR = new Set(['size', 'data', 'mount-point', 'mode', 'cache-size', 'cache-dir', 'phone', 'password-file', 'new-password-file']);
+const COM_VALOR = new Set(['folder', 'size', 'data', 'mount-point', 'mode', 'cache-size', 'cache-dir', 'phone', 'password-file', 'new-password-file']);
+let resticArgs = null; // everything after "restic" belongs to restic, untouched
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
+  if (a === 'restic' && !pos.length) { pos.push(a); resticArgs = argv.slice(i + 1); break; }
   if (!a.startsWith('--')) { pos.push(a); continue; }
   const [k, v] = a.slice(2).split(/=(.*)/s);
   if (COM_VALOR.has(k)) { opt[k] = v !== undefined ? v : argv[++i]; if (opt[k] === undefined) morrer(`--${k} needs a value.`); }
@@ -238,6 +245,36 @@ async function cmdRun() {
  * Streams stdin into the running drive's own server, which forwards it to Telegram as it arrives:
  * nothing is spooled to disk (a copy through the mounted folder is). Files over 1.9 GB are split as usual.
  */
+/**
+ * restic keeps dated, deduplicated snapshots in write-once packs, which is what Telegram stores well.
+ * It talks to the running drive's local server through rclone (no mount involved, nothing spooled).
+ */
+async function cmdRestic() {
+  const { spawn, spawnSync } = require('child_process');
+  if (!pidRodando()) morrer('The drive is not running. Start it first: node cli.js run');
+  let srv;
+  try { srv = JSON.parse(fs.readFileSync(arqServidor, 'utf8')); } catch { morrer('Cannot find the running drive (no server.json in the data folder).'); }
+  const rclone = localizarRclone(path.join(__dirname, 'vendor'));
+  try { fs.accessSync(rclone, fs.constants.X_OK); } catch { morrer('rclone is missing. Run: npm run fetch-rclone'); }
+  if (spawnSync('restic', ['version'], { stdio: 'ignore' }).error) morrer('restic is not installed. macOS: brew install restic   Debian/Ubuntu: sudo apt install restic');
+  const pasta = String(opt.folder || 'restic-' + os.hostname().split('.')[0]).replace(/^\/+|\/+$/g, '');
+  if (!pasta || pasta.includes('/')) morrer('--folder must be one top-level folder name.');
+  const env = Object.assign({}, process.env, {
+    RCLONE_CONFIG_T2D_TYPE: 'webdav', RCLONE_CONFIG_T2D_URL: `http://127.0.0.1:${srv.port}/`,
+    RCLONE_CONFIG_T2D_VENDOR: 'other', RCLONE_CONFIG_T2D_BEARER_TOKEN: srv.token,
+    RESTIC_REPOSITORY: `rclone:t2d:${pasta}`,
+  });
+  const arqSenha = path.join(dataDir, 'restic-password');
+  if (!env.RESTIC_PASSWORD_FILE && !env.RESTIC_PASSWORD && !env.RESTIC_PASSWORD_COMMAND && fs.existsSync(arqSenha)) env.RESTIC_PASSWORD_FILE = arqSenha;
+  let args = ['-o', `rclone.program=${rclone}`, ...(resticArgs || [])];
+  // big packs: fewer Telegram messages (16 MB is restic's default)
+  if (['backup', 'prune', 'forget'].includes((resticArgs || [])[0]) && !args.some((a) => a.startsWith('--pack-size'))) args.push('--pack-size', '128');
+  const filho = spawn('restic', args, { stdio: 'inherit', env });
+  for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { try { filho.kill(s); } catch {} });
+  const code = await new Promise((r) => filho.on('exit', (c, sig) => r(c == null ? (sig ? 130 : 1) : c)));
+  process.exit(code);
+}
+
 async function cmdPut() {
   const http = require('http');
   let destino = pos[1];
@@ -496,7 +533,7 @@ WantedBy=default.target
 (async () => {
   const cmd = pos[0];
   if (!cmd || cmd === 'help' || opt.help) { console.log(AJUDA); return; }
-  const cmds = { key: cmdKey, login: cmdLogin, run: cmdRun, put: cmdPut, status: cmdStatus, speedtest: cmdSpeedtest, encrypt: cmdEncrypt, unlock: cmdUnlock, logout: cmdLogout, service: cmdService };
+  const cmds = { key: cmdKey, login: cmdLogin, run: cmdRun, put: cmdPut, restic: cmdRestic, status: cmdStatus, speedtest: cmdSpeedtest, encrypt: cmdEncrypt, unlock: cmdUnlock, logout: cmdLogout, service: cmdService };
   if (!cmds[cmd]) morrer(`Unknown command "${cmd}".\n\n${AJUDA}`);
   await cmds[cmd]();
   if (cmd !== 'run') process.exit(0);

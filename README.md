@@ -368,3 +368,18 @@ English fork and rebrand: **dimzfrantic**.
 Built with [Electron](https://www.electronjs.org/), [GramJS](https://github.com/gram-js/gramjs)
 (MIT), [rclone](https://rclone.org/) (MIT) and [WinFsp](https://winfsp.dev/) (GPLv3 with FLOSS
 exception; see `vendor/LICENSE-winfsp.txt`).
+
+### Snapshot backups with restic
+
+`node cli.js restic <restic arguments>` runs [restic](https://restic.net) against a folder of the running drive
+(default `restic-<computer name>`, or `--folder NAME` before `restic`). restic keeps dated snapshots, sends only
+what changed and stores write-once packs, which suits Telegram. It talks to the drive's local server directly, so
+it works whether or not the drive is mounted.
+
+    node cli.js restic init
+    node cli.js restic backup ~/Documents
+    node cli.js restic snapshots
+    node cli.js restic restore latest --target ~/restored
+
+restic has its own password, separate from the drive's encryption password. If the file `restic-password` exists
+in the data folder it is used; otherwise restic asks.
