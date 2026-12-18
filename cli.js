@@ -327,6 +327,18 @@ function avisar(url, texto, prazo = 10000) {
   });
 }
 
+/** "keep": { "daily": 7, "weekly": 4, "monthly": 12, "last": 3, ... } of backup.json, as restic forget flags. */
+function regraManter() {
+  let k;
+  try { k = JSON.parse(fs.readFileSync(path.join(dataDir, 'backup.json'), 'utf8')).keep; } catch { return []; }
+  const args = [];
+  for (const nome of ['last', 'hourly', 'daily', 'weekly', 'monthly', 'yearly']) {
+    const n = k && Number(k[nome]);
+    if (Number.isInteger(n) && n > 0) args.push(`--keep-${nome}`, String(n));
+  }
+  return args;
+}
+
 async function cmdBackupRun() {
   const { spawn } = require('child_process');
   const hora = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -399,6 +411,18 @@ async function cmdBackupRun() {
     if (code !== 0 && code !== 3) falhas.push(`${nome} (restic exit code ${code})`);
   }
   if (falhas.length) await sair(1, `FAILED after ${tentativas} tries: ${falhas.join('; ')}. Log: ${path.join(dataDir, 'backup.log')}`);
+  // retention ("keep" of backup.json), only after a run in which every job was saved
+  const manter = regraManter();
+  if (manter.length) {
+    marcar('retention (forget --prune)');
+    console.log(`[${hora()}] retention: forget ${manter.join(' ')} --prune`);
+    filho = spawn(process.execPath, [...base.slice(0, -1), 'forget', '--group-by', 'host,paths', ...manter, '--prune'], { stdio: ['ignore', 'inherit', 'inherit'] });
+    const code = await new Promise((r) => filho.on('exit', (c) => r(c == null ? 130 : c)));
+    filho = null;
+    if (parar) await sair(130, `stopped by ${parar} during retention (forget --prune). The backups of this run were saved.`, 1);
+    if (code !== 0) await sair(1, `the backups were saved, but retention (forget --prune) failed with restic exit code ${code}. Log: ${path.join(dataDir, 'backup.log')}`);
+    console.log(`[${hora()}] retention done`);
+  }
   await sair(0);
 }
 

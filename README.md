@@ -404,6 +404,10 @@ job still fails after its tries, when the run is stopped (logout, shutdown), and
 previous one was cut short without a chance to report (kill, crash, power loss). An alert that cannot be sent
 is kept and sent by the next run. Nothing is posted when all goes well.
 
+To thin out old snapshots, add `"keep": { "daily": 7, "weekly": 4, "monthly": 12 }` (also `last`, `hourly`,
+`yearly`). After a run in which every job was saved, `restic forget --prune` applies it to each path separately.
+Without `keep`, nothing is ever removed.
+
 A job that fails is tried three times, a minute apart. Output goes to `backup.log` in the data folder. A Mac
 that is asleep at the set time runs the backup at the next wake. On macOS the scheduled job runs outside
 Terminal, so `node` itself needs Full Disk Access (System Settings > Privacy & Security), or protected folders
