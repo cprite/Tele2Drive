@@ -20,7 +20,13 @@ const PARALLEL = 4;
 const UP_PARTE = 512 * 1024;            // tamanho de cada pedaço enviado (máximo do Telegram)
 const UP_GRANDE = 10 * 1024 * 1024;     // acima disso o Telegram exige o envio "grande"
 const UP_PARALELO = 6;                  // pedaços enviados ao mesmo tempo
-const UP_PARALELO_LIMITADO = 2;         // ...while Telegram is speed-limiting the account
+const UP_PARALELO_LIMITADO = 2;
+// A connection to Telegram can fall into a crawl (about 130-160 KB/s, heavy packet loss) and stay there for hours,
+// on free and Premium accounts alike; a fresh connection is back at full speed. So when pieces have been queued
+// the whole time and still less than this got through, the connection is replaced.
+const LENTO_JANELA = 60 * 1000;          // how long the crawl must last
+const LENTO_TAXA = 300 * 1024;           // bytes/s below which a busy connection counts as crawling
+const LENTO_PAUSA = 10 * 60 * 1000;      // at least this long between two reconnects         // ...while Telegram is speed-limiting the account
 const LIMITE_ESQUECE = 10 * 60 * 1000;  // no wait requested for this long = the limit is considered over
 
 /** Onde ficam os recursos (ícones) de um .exe/.dll: lê o cabeçalho PE do 1º trecho. */
@@ -225,6 +231,25 @@ class TelegramStorage {
   /** Did Telegram ask an upload to slow down in the last minute? */
   limitado() { return !!this.limite && Date.now() - this.limite.ultimo < 60 * 1000; }
 
+  /** Upload watchdog: called when a piece starts (+1), is delivered (-1, bytes) or fails (-1, 0). */
+  _vigiarEnvio(delta, bytes, sender) {
+    const agora = Date.now();
+    const v = this._vig || (this._vig = { voo: 0, desde: agora, bytes: 0, ultimaTroca: 0 });
+    if (delta > 0 && v.voo === 0) { v.desde = agora; v.bytes = 0; } // idle until now: the window starts here
+    v.voo = Math.max(0, v.voo + delta);
+    v.bytes += bytes || 0;
+    const dur = agora - v.desde;
+    if (dur < (this.lentoJanela || LENTO_JANELA)) return;
+    const taxa = v.bytes / (dur / 1000);
+    v.desde = agora; v.bytes = 0;
+    if (v.voo === 0 || taxa >= (this.lentoTaxa || LENTO_TAXA) || this.limitado()) return; // explicit limit: a new connection would not help
+    if (agora - v.ultimaTroca < (this.lentoPausa == null ? LENTO_PAUSA : this.lentoPausa)) return;
+    if (!sender || typeof sender.reconnect !== 'function') return;
+    v.ultimaTroca = agora; this.reconexoes = (this.reconexoes || 0) + 1;
+    if (this.log) this.log(`Uploads are crawling (${Math.round(taxa / 1024)} KB/s with pieces waiting): reconnecting to Telegram.`);
+    try { sender.reconnect(); } catch (e) { if (this.log) this.log('Reconnect failed: ' + (e && e.message || e)); }
+  }
+
   novoEnvio({ nome, tamanho, ref, cifrar, onProgress }) {
     const tg = this;
     const fileId = bigInt.randBetween(bigInt(1), bigInt('9223372036854775807'));
@@ -239,16 +264,19 @@ class TelegramStorage {
       const p = (async () => {
         for (let t = 0; ; t++) {
           if (cancelado) throw new Error('Upload cancelled');
-          let sender;
+          let sender, contando = false;
           try {
             sender = await tg.client.getSender(tg.client.session.dcId);
+            tg._vigiarEnvio(1, 0, sender); contando = true;
             await sender.send(grande
               ? new Api.upload.SaveBigFilePart({ fileId, filePart: i, fileTotalParts: total, bytes })
               : new Api.upload.SaveFilePart({ fileId, filePart: i, bytes }));
+            contando = false; tg._vigiarEnvio(-1, bytes.length, sender);
             enviado += bytes.length;
             if (onProgress) onProgress(enviado);
             return;
           } catch (e) {
+            if (contando) tg._vigiarEnvio(-1, 0, sender);
             if (e.seconds) {
               // Telegram's rate limit (FLOOD_WAIT): it used to be silent, which made slow uploads a mystery
               // On upload parts this is FLOOD_PREMIUM_WAIT_X: Telegram caps the upload speed of accounts without

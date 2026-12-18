@@ -1,0 +1,74 @@
+'use strict';
+// A connection that crawls while pieces are queued is replaced (once per pause), the file still arrives intact;
+// a slow source, an explicit Telegram limit or a healthy connection never trigger it.
+const assert = require('assert');
+const crypto = require('crypto');
+const { TelegramStorage } = require('../src/telegram');
+
+function novo() {
+  const linhas = [];
+  const tg = new TelegramStorage({ apiId: 1, apiHash: 'a'.repeat(32), session: '', log: (...a) => linhas.push(a.join(' ')) });
+  tg.peer = {};
+  tg.client.sendFile = async () => ({ id: 7 });
+  return { tg, linhas };
+}
+
+(async () => {
+  // 1) crawling connection: slow until reconnect() is called, fast after
+  {
+    const { tg, linhas } = novo();
+    tg.lentoJanela = 150; tg.lentoPausa = 100000; tg.lentoTaxa = 100 * 1024 * 1024; // the fake "crawl" is 60 ms a piece
+    const partes = new Map(); let lento = true, trocas = 0;
+    const sender = { reconnect() { trocas++; lento = false; }, async send(req) { await new Promise((r) => setTimeout(r, lento ? 60 : 1)); partes.set(req.filePart, Buffer.from(req.bytes)); return true; } };
+    tg.client.getSender = async () => sender;
+    const dados = crypto.randomBytes(40 * 512 * 1024 + 77);
+    const envio = tg.novoEnvio({ nome: 'a.bin', tamanho: dados.length });
+    for (let o = 0; o < dados.length; o += 400000) await envio.escrever(dados.subarray(o, o + 400000));
+    await envio.concluir('x');
+    assert.strictEqual(trocas, 1, 'reconnected exactly once');
+    assert.ok(Buffer.concat([...Array(41).keys()].map((i) => partes.get(i))).equals(dados), 'file intact');
+    assert.strictEqual(linhas.filter((l) => /crawling/.test(l)).length, 1);
+  }
+  // 2) healthy connection: never
+  {
+    const { tg } = novo();
+    tg.lentoJanela = 30;
+    let trocas = 0;
+    const sender = { reconnect() { trocas++; }, async send() { await new Promise((r) => setTimeout(r, 2)); return true; } };
+    tg.client.getSender = async () => sender;
+    const dados = crypto.randomBytes(60 * 512 * 1024);
+    const envio = tg.novoEnvio({ nome: 'b.bin', tamanho: dados.length });
+    for (let o = 0; o < dados.length; o += 400000) await envio.escrever(dados.subarray(o, o + 400000));
+    await envio.concluir('x');
+    assert.strictEqual(trocas, 0, 'fast connection is left alone');
+  }
+  // 3) slow source (connection idle between pieces): never
+  {
+    const { tg } = novo();
+    tg.lentoJanela = 60;
+    let trocas = 0;
+    const sender = { reconnect() { trocas++; }, async send() { return true; } };
+    tg.client.getSender = async () => sender;
+    const envio = tg.novoEnvio({ nome: 'c.bin', tamanho: 6 * 512 * 1024 });
+    for (let i = 0; i < 6; i++) { await envio.escrever(crypto.randomBytes(512 * 1024)); await new Promise((r) => setTimeout(r, 40)); }
+    await envio.concluir('x');
+    assert.strictEqual(trocas, 0, 'a slow source is not a slow connection');
+  }
+  // 4) explicit Telegram limit: never
+  {
+    const { tg } = novo();
+    tg.lentoJanela = 100;
+    let trocas = 0; const visto = new Set();
+    const sender = { reconnect() { trocas++; }, async send(req) {
+      await new Promise((r) => setTimeout(r, 40));
+      if (!visto.has(req.filePart)) { visto.add(req.filePart); throw Object.assign(new Error('wait'), { seconds: 0.05 }); }
+      return true; } };
+    tg.client.getSender = async () => sender;
+    const dados = crypto.randomBytes(10 * 512 * 1024);
+    const envio = tg.novoEnvio({ nome: 'd.bin', tamanho: dados.length });
+    await envio.escrever(dados); await envio.concluir('x');
+    assert.strictEqual(trocas, 0, 'no reconnect while Telegram is explicitly limiting');
+  }
+  console.log('OK: crawling connection — detected, replaced once, file intact; no false alarms');
+  process.exit(0);
+})().catch((e) => { console.error('FAILED:', e); process.exit(1); });
