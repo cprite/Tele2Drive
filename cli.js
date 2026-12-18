@@ -28,6 +28,7 @@ Usage: node cli.js <command> [options]
                               node cli.js restic backup ~/Documents
                               node cli.js restic snapshots   |   restic restore latest --target ~/restored
                             --folder NAME before "restic" picks the drive folder (default: restic-<this computer>)
+                            On macOS the computer is kept awake while a backup, restore, prune or check runs.
   speedtest                 Measure this computer's upload/download speed to Telegram (drive stopped)
   encrypt on                Encrypt every new upload with a password (AES-256, done on this computer)
   encrypt off               Stop encrypting new uploads (encrypted files still open)
@@ -276,8 +277,17 @@ async function cmdRestic() {
   // big packs: fewer Telegram messages (16 MB is restic's default)
   if (['backup', 'prune', 'forget'].includes((resticArgs || [])[0]) && !args.some((a) => a.startsWith('--pack-size'))) args.push('--pack-size', '128');
   const filho = spawn('restic', args, { stdio: 'inherit', env });
+  // macOS: keep the computer from idle-sleeping while a long restic run is going (ends with restic)
+  let acordado = null;
+  if (process.platform === 'darwin' && filho.pid && ['backup', 'restore', 'prune', 'forget', 'check', 'copy'].includes((resticArgs || [])[0])) {
+    try {
+      acordado = spawn('caffeinate', ['-i', '-w', String(filho.pid)], { stdio: 'ignore' });
+      acordado.on('error', () => { acordado = null; });
+    } catch { acordado = null; }
+  }
   for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { try { filho.kill(s); } catch {} });
   const code = await new Promise((r) => filho.on('exit', (c, sig) => r(c == null ? (sig ? 130 : 1) : c)));
+  if (acordado) { try { acordado.kill(); } catch {} }
   process.exit(code);
 }
 

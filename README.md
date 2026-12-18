@@ -383,3 +383,6 @@ it works whether or not the drive is mounted.
 
 restic has its own password, separate from the drive's encryption password. If the file `restic-password` exists
 in the data folder it is used; otherwise restic asks.
+
+On macOS the computer is kept from idle-sleeping while `backup`, `restore`, `prune`, `forget`, `check` or `copy`
+runs (through `caffeinate`, which stops when restic does). Closing the lid still puts it to sleep.
