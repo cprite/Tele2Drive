@@ -39,6 +39,7 @@ Usage: node cli.js <command> [options]
   service install           Start "run" at boot (systemd user unit on Linux, LaunchAgent on macOS)
   service uninstall         Remove it
   backup-run                Run the restic backups listed in backup.json (in the data folder), one after another
+                            --test-alert only posts a test line to the "alert_webhook" of backup.json
   service install-backup    Run "backup-run" every day (--at HH:MM, default 13:00); needs the file restic-password
   service uninstall-backup  Remove the daily backup
 
@@ -358,6 +359,12 @@ async function cmdBackupRun() {
     try { fs.appendFileSync(arqPendente, `${linha} (reported late; happened ${hora()} UTC)\n`); } catch {}
     console.log(`[${hora()}] the alert could not be sent; kept for the next run`);
   };
+  if (opt['test-alert']) {
+    if (!webhook) morrer(`No "alert_webhook" in ${path.join(dataDir, 'backup.json')}.`);
+    const ok = await avisar(webhook, `Tele2Drive backup on ${maquina}: test alert. Failed or interrupted backups are reported here.`);
+    console.log(ok ? 'Test alert sent.' : 'The test alert could NOT be sent (check the webhook address and the network).');
+    process.exit(ok ? 0 : 1);
+  }
   const sair = async (code, texto, n) => { if (texto) await alerta(texto, n); try { fs.rmSync(arqMarca, { force: true }); } catch {} process.exit(code); };
 
   // a run that is still going: leave it alone. A marker without its process: that run was cut short.
