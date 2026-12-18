@@ -522,6 +522,7 @@ WantedBy=default.target
   <key>ProgramArguments</key><array>${[node, script, 'run', ...extra].map((a) => `<string>${x(a)}</string>`).join('')}</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
   <key>StandardOutPath</key><string>${x(path.join(dataDir, 'headless.out.log'))}</string>
   <key>StandardErrorPath</key><string>${x(path.join(dataDir, 'headless.out.log'))}</string>
 </dict></plist>

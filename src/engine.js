@@ -328,7 +328,7 @@ class Engine {
         return true;
       } catch (e) {
         if (this.status !== 'reconectando') return false;
-        const seg = Math.min(5 * (t + 1), 30);
+        const seg = 10; // steady: a laptop is often offline for a while, and should be back within seconds of the network
         this._semRede = true;
         this.log(`No connection to Telegram (${e.errorMessage || e.message}). Retrying in ${seg}s...`);
         this._emit();
