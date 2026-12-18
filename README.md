@@ -384,5 +384,24 @@ it works whether or not the drive is mounted.
 restic has its own password, separate from the drive's encryption password. If the file `restic-password` exists
 in the data folder it is used; otherwise restic asks.
 
+#### Daily backups
+
+Write the jobs to `backup.json` in the data folder; each job becomes its own snapshot:
+
+    { "jobs": [
+        { "paths": ["~"], "args": ["--exclude-file", "~/.restic-excludes", "--exclude-caches"] },
+        { "paths": ["/Applications"] }
+    ] }
+
+Put the restic password in the file `restic-password` in the same folder (readable only by you), then:
+
+    node cli.js backup-run                          # run all jobs once, now
+    node cli.js service install-backup --at 13:00   # every day (LaunchAgent on macOS, systemd timer on Linux)
+
+A job that fails is tried three times, a minute apart. Output goes to `backup.log` in the data folder. A Mac
+that is asleep at the set time runs the backup at the next wake. On macOS the scheduled job runs outside
+Terminal, so `node` itself needs Full Disk Access (System Settings > Privacy & Security), or protected folders
+such as Documents and Mail are skipped.
+
 On macOS the computer is kept from idle-sleeping while `backup`, `restore`, `prune`, `forget`, `check` or `copy`
 runs (through `caffeinate`, which stops when restic does). Closing the lid still puts it to sleep.

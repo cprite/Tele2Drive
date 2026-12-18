@@ -38,6 +38,9 @@ Usage: node cli.js <command> [options]
   logout                    End the Telegram session on this computer
   service install           Start "run" at boot (systemd user unit on Linux, LaunchAgent on macOS)
   service uninstall         Remove it
+  backup-run                Run the restic backups listed in backup.json (in the data folder), one after another
+  service install-backup    Run "backup-run" every day (--at HH:MM, default 13:00); needs the file restic-password
+  service uninstall-backup  Remove the daily backup
 
 Options for "run" (remembered for next time):
   --mount-point <folder>    Where the drive appears (default ${IS_WIN ? 'T' : '~/Tele2Drive'})
@@ -59,7 +62,7 @@ Everywhere:
 // ---------- arguments
 const argv = process.argv.slice(2);
 const pos = [], opt = {};
-const COM_VALOR = new Set(['folder', 'size', 'data', 'mount-point', 'mode', 'cache-size', 'cache-dir', 'phone', 'password-file', 'new-password-file']);
+const COM_VALOR = new Set(['folder', 'size', 'data', 'mount-point', 'mode', 'cache-size', 'cache-dir', 'phone', 'password-file', 'new-password-file', 'at']);
 let resticArgs = null; // everything after "restic" belongs to restic, untouched
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
@@ -291,6 +294,53 @@ async function cmdRestic() {
   process.exit(code);
 }
 
+/**
+ * Scheduled backups: every job of <data>/backup.json is one "restic backup" (one snapshot per job).
+ *   { "jobs": [ { "paths": ["~"], "args": ["--exclude-file", "~/.restic-excludes"] }, { "paths": ["/Applications"] } ] }
+ * A leading ~ is the home folder. restic's "some files could not be read" (exit 3) counts as done.
+ */
+function lerTrabalhos() {
+  const arq = path.join(dataDir, 'backup.json');
+  let cfg;
+  try { cfg = JSON.parse(fs.readFileSync(arq, 'utf8')); } catch (e) { morrer(`Cannot read ${arq}: ${e.code === 'ENOENT' ? 'the file does not exist' : e.message}`); }
+  const casa = (x) => String(x).replace(/^~(?=\/|$)/, os.homedir());
+  const jobs = (cfg && Array.isArray(cfg.jobs) ? cfg.jobs : []).map((j) => ({
+    paths: (Array.isArray(j.paths) ? j.paths : []).map(casa),
+    args: (Array.isArray(j.args) ? j.args : []).map(casa),
+  }));
+  if (!jobs.length || jobs.some((j) => !j.paths.length)) morrer(`${arq} needs "jobs", each with at least one entry in "paths".`);
+  return jobs;
+}
+
+async function cmdBackupRun() {
+  const { spawn } = require('child_process');
+  const jobs = lerTrabalhos();
+  if (!process.env.RESTIC_PASSWORD_FILE && !process.env.RESTIC_PASSWORD && !process.env.RESTIC_PASSWORD_COMMAND && !fs.existsSync(path.join(dataDir, 'restic-password'))) {
+    morrer(`No restic password for an unattended run. Put it in ${path.join(dataDir, 'restic-password')} (readable only by you).`);
+  }
+  const hora = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const tentativas = Number(process.env.TELE2DRIVE_BACKUP_TRIES) || 3, pausa = Number(process.env.TELE2DRIVE_BACKUP_WAIT_MS) || 60000;
+  const base = [path.resolve(__filename), ...(opt.data ? ['--data', dataDir] : []), ...(opt.folder ? ['--folder', String(opt.folder)] : []), 'restic', 'backup'];
+  let filho = null, parar = false, falhas = 0;
+  for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { parar = true; try { if (filho) filho.kill(s); } catch {} });
+  for (const j of jobs) {
+    let code = 1;
+    for (let t = 1; t <= tentativas && !parar; t++) {
+      console.log(`[${hora()}] backup ${j.paths.join(' ')}${t > 1 ? ` (try ${t})` : ''}`);
+      filho = spawn(process.execPath, [...base, ...j.args, ...j.paths], { stdio: ['ignore', 'inherit', 'inherit'] });
+      code = await new Promise((r) => filho.on('exit', (c) => r(c == null ? 130 : c)));
+      filho = null;
+      if (code === 0 || code === 3 || parar) break;
+      console.log(`[${hora()}] failed with code ${code}${t < tentativas ? `; trying again in ${Math.round(pausa / 1000)} s` : ''}`);
+      if (t < tentativas) await new Promise((r) => setTimeout(r, pausa));
+    }
+    if (parar) { console.log(`[${hora()}] stopped`); process.exit(130); }
+    console.log(`[${hora()}] ${code === 0 ? 'done' : code === 3 ? 'done, some files could not be read' : 'FAILED'}: ${j.paths.join(' ')}`);
+    if (code !== 0 && code !== 3) falhas++;
+  }
+  process.exit(falhas ? 1 : 0);
+}
+
 async function cmdPut() {
   const http = require('http');
   let destino = pos[1];
@@ -492,11 +542,60 @@ async function cmdLogout() {
   console.log('Signed out. The files stay in your Telegram channel.');
 }
 
+function servicoBackup(instalar, node, script, extra) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(opt.at || '13:00'));
+  if (!m || +m[1] > 23 || +m[2] > 59) morrer('--at needs a time like 13:00');
+  const hh = +m[1], mm = +m[2], quando = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  const pastaExtra = opt.folder ? ['--folder', String(opt.folder)] : [];
+  const cmd = [node, script, ...extra, ...pastaExtra, 'backup-run'];
+  const log = path.join(dataDir, 'backup.log');
+  if (IS_LINUX) {
+    const dir = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'systemd', 'user');
+    const unit = path.join(dir, 'tele2drive-backup.service'), timer = path.join(dir, 'tele2drive-backup.timer');
+    if (!instalar) {
+      fs.rmSync(unit, { force: true }); fs.rmSync(timer, { force: true });
+      console.log(`Removed ${unit} and ${timer}\nIf it was enabled, finish with:\n  systemctl --user disable --now tele2drive-backup.timer\n  systemctl --user daemon-reload`);
+      return;
+    }
+    lerTrabalhos();
+    const q = (x) => (/[\s"\\$]/.test(x) ? `"${x.replace(/(["\\$])/g, '\\$1')}"` : x);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(unit, `[Unit]\nDescription=Tele2Drive daily restic backup\n\n[Service]\nType=oneshot\nExecStart=${cmd.map(q).join(' ')}\nStandardOutput=append:${log}\nStandardError=append:${log}\n`);
+    fs.writeFileSync(timer, `[Unit]\nDescription=Tele2Drive daily restic backup\n\n[Timer]\nOnCalendar=*-*-* ${quando}:00\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n`);
+    console.log(`Wrote ${unit}\nWrote ${timer}\nDaily at ${quando}. Turn it on with:\n  systemctl --user daemon-reload\n  systemctl --user enable --now tele2drive-backup.timer\nLog: ${log}`);
+  } else if (IS_MAC) {
+    const plist = path.join(os.homedir(), 'Library', 'LaunchAgents', 'com.dimzfrantic.tele2drive.backup.plist');
+    if (!instalar) {
+      console.log(`If it is loaded, first run:\n  launchctl unload ${plist}`);
+      fs.rmSync(plist, { force: true });
+      console.log(`Removed ${plist}`);
+      return;
+    }
+    lerTrabalhos();
+    const x = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    fs.mkdirSync(path.dirname(plist), { recursive: true });
+    // launchd starts jobs with a bare PATH: keep the one in use now, so restic (Homebrew) is found
+    fs.writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.dimzfrantic.tele2drive.backup</string>
+  <key>ProgramArguments</key><array>${cmd.map((a) => `<string>${x(a)}</string>`).join('')}</array>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>${hh}</integer><key>Minute</key><integer>${mm}</integer></dict>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>${x(process.env.PATH || '/usr/bin:/bin')}</string></dict>
+  <key>StandardOutPath</key><string>${x(log)}</string>
+  <key>StandardErrorPath</key><string>${x(log)}</string>
+</dict></plist>
+`);
+    console.log(`Wrote ${plist}\nDaily at ${quando} (if the Mac is asleep then, at the next wake). Turn it on with:\n  launchctl load ${plist}\nRun it once now:  launchctl start com.dimzfrantic.tele2drive.backup\nLog: ${log}\nmacOS: give Full Disk Access to ${node} (System Settings > Privacy & Security), or protected folders are skipped.`);
+  } else morrer('On Windows use Task Scheduler to run:  node cli.js backup-run');
+}
+
 function cmdService() {
   const acao = pos[1];
-  if (!['install', 'uninstall'].includes(acao)) morrer('Usage: node cli.js service install|uninstall');
+  if (!['install', 'uninstall', 'install-backup', 'uninstall-backup'].includes(acao)) morrer('Usage: node cli.js service install|uninstall|install-backup|uninstall-backup');
   const node = process.execPath, script = path.resolve(__filename);
   const extra = opt.data ? ['--data', dataDir] : [];
+  if (acao.endsWith('-backup')) return servicoBackup(acao === 'install-backup', node, script, extra);
   if (IS_LINUX) {
     const unit = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'systemd', 'user', 'tele2drive.service');
     if (acao === 'uninstall') {
@@ -550,7 +649,7 @@ WantedBy=default.target
 (async () => {
   const cmd = pos[0];
   if (!cmd || cmd === 'help' || opt.help) { console.log(AJUDA); return; }
-  const cmds = { key: cmdKey, login: cmdLogin, run: cmdRun, put: cmdPut, restic: cmdRestic, status: cmdStatus, speedtest: cmdSpeedtest, encrypt: cmdEncrypt, unlock: cmdUnlock, logout: cmdLogout, service: cmdService };
+  const cmds = { key: cmdKey, login: cmdLogin, run: cmdRun, put: cmdPut, restic: cmdRestic, 'backup-run': cmdBackupRun, status: cmdStatus, speedtest: cmdSpeedtest, encrypt: cmdEncrypt, unlock: cmdUnlock, logout: cmdLogout, service: cmdService };
   if (!cmds[cmd]) morrer(`Unknown command "${cmd}".\n\n${AJUDA}`);
   await cmds[cmd]();
   if (cmd !== 'run') process.exit(0);
