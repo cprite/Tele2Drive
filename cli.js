@@ -232,7 +232,13 @@ async function cmdRun() {
   // rclone died or the drive was unmounted from outside: leave, so the service manager starts us again
   const antes = engine.mounter.onUnexpectedExit;
   engine.mounter.onUnexpectedExit = (c) => { if (antes) antes(c); sair(1, 'The drive went away: exiting.'); };
-  engine.onServer = (s) => { try { fs.writeFileSync(arqServidor, JSON.stringify(s), { mode: 0o600 }); } catch {} };
+  // the same port and token every time, so clients survive a restart of the drive
+  const arqFixo = path.join(dataDir, 'server-keep.json');
+  try { const f = JSON.parse(fs.readFileSync(arqFixo, 'utf8')); if (f.port && f.token) engine.servidorFixo = f; } catch {}
+  engine.onServer = (s) => {
+    try { fs.writeFileSync(arqServidor, JSON.stringify(s), { mode: 0o600 }); } catch {}
+    try { fs.writeFileSync(arqFixo, JSON.stringify(s), { mode: 0o600 }); } catch {}
+  };
   engine.onLoggedIn = () => {
     if (opt['no-mount']) { engine.log('Running without a mounted folder (--no-mount): use "node cli.js put" to upload.'); gravarStatus(engine.state(), true); return; }
     engine.mount().then(() => gravarStatus(engine.state(), true)).catch((e) => sair(1, 'Could not mount: ' + e.message + (/not empty|mount point/.test(e.message) ? '  (use: node cli.js run --mount-point <empty folder>)' : '')));

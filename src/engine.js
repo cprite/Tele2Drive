@@ -612,13 +612,17 @@ class Engine {
 
   async _startServer() {
     if (this.server) return;
-    this.token = crypto.randomBytes(24).toString('hex');
+    // headless mode keeps the same port and token across restarts (this.servidorFixo), so a client that was
+    // talking to the server (a long restic backup) carries on when the service manager starts us again
+    const fixo = this.servidorFixo || {};
+    this.token = fixo.token || crypto.randomBytes(24).toString('hex');
     const pa = this.pastas;
     this.server = new DriveServer({
       index: this.index, storage: this.tg, token: this.token, log: this.log, onActivity: () => this._emit(),
       ganchos: { chaveCifra: () => (this._querCifrar() && this.tg && this.tg.chave) || null, cifraBloqueada: () => this._cifraBloqueada(), podeAbrirCifrado: () => !!(this.tg && this.tg.chave), canalPara: (p) => pa.canalPara(p), aoCriarPasta: (p) => pa.aoCriarPasta(p), aoMover: (a, b, c) => pa.aoMover(a, b, c), antesDeApagar: (p) => pa.antesDeApagar(p), aoListar: (arqs) => { if (this.tg) this.tg.preaquecer(arqs); this.miniaturas.priorizar(arqs); } },
     });
-    await this.server.listen(0);
+    if (fixo.port) { try { await this.server.listen(fixo.port); } catch (e) { this.log(`Port ${fixo.port} is taken (${e.code || e.message}): using another one.`); await this.server.listen(0); } }
+    else await this.server.listen(0);
     this.log('Local server ready on port', this.server.port);
     if (this.onServer) this.onServer({ port: this.server.port, token: this.token });
   }

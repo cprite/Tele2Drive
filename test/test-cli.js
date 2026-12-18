@@ -132,8 +132,17 @@ const cli = (dir, ...args) => { const r = spawnSync(process.execPath, [CLI, ...a
     assert.strictEqual(rp5.status, 0, String(rp5.stderr));
     for (let i = 0; i < 20; i++) { s = JSON.parse(cli(d5, 'status', '--json').out); if (s.stats.files === 1) break; await sleep(250); }
     assert.strictEqual(s.stats.files, 1);
+    const antes5 = JSON.parse(fs.readFileSync(path.join(d5, 'server.json'), 'utf8'));
     q.kill('SIGTERM'); assert.strictEqual(await f5, 0);
     console.log('OK: run --no-mount serves "put" without rclone or FUSE');
+    // a restart keeps the port and the token: a client in the middle of a long job carries on
+    const q2 = spawn(process.execPath, ['-r', FAKE, CLI, 'run', '--no-mount', '--data', d5], { stdio: 'ignore', env: { ...process.env, PATH: '/nonexistent' } });
+    const f6 = new Promise((res) => q2.on('exit', (code) => res(code)));
+    for (let i = 0; i < 60 && !fs.existsSync(path.join(d5, 'server.json')) && q2.exitCode === null; i++) await sleep(250);
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(d5, 'server.json'), 'utf8')), antes5, 'same port and token after a restart');
+    assert.strictEqual(fs.statSync(path.join(d5, 'server-keep.json')).mode & 0o077, 0, 'kept port/token file is private');
+    q2.kill('SIGTERM'); assert.strictEqual(await f6, 0);
+    console.log('OK: the local server keeps its port and token across restarts');
   }
 
   // ---------- encryption password
