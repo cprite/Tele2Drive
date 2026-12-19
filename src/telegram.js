@@ -26,7 +26,8 @@ const UP_PARALELO_LIMITADO = 2;
 // the whole time and still less than this got through, the connection is replaced.
 const LENTO_JANELA = 60 * 1000;          // how long the crawl must last
 const LENTO_TAXA = 300 * 1024;           // bytes/s below which a busy connection counts as crawling
-const LENTO_PAUSA = 10 * 60 * 1000;      // at least this long between two reconnects         // ...while Telegram is speed-limiting the account
+const LENTO_PAUSA = 10 * 60 * 1000;      // rest this long after LENTO_SEGUIDAS reconnects in a row did not help
+const LENTO_SEGUIDAS = 5;                // a new connection can crawl too: try this many, one per window, before resting         // ...while Telegram is speed-limiting the account
 const LIMITE_ESQUECE = 10 * 60 * 1000;  // no wait requested for this long = the limit is considered over
 
 /** Onde ficam os recursos (ícones) de um .exe/.dll: lê o cabeçalho PE do 1º trecho. */
@@ -242,11 +243,15 @@ class TelegramStorage {
     if (dur < (this.lentoJanela || LENTO_JANELA)) return;
     const taxa = v.bytes / (dur / 1000);
     v.desde = agora; v.bytes = 0;
-    if (v.voo === 0 || taxa >= (this.lentoTaxa || LENTO_TAXA) || this.limitado()) return; // explicit limit: a new connection would not help
-    if (agora - v.ultimaTroca < (this.lentoPausa == null ? LENTO_PAUSA : this.lentoPausa)) return;
+    if (taxa >= (this.lentoTaxa || LENTO_TAXA)) { v.seguidas = 0; return; } // healthy again
+    if (v.voo === 0 || this.limitado()) return; // explicit limit: a new connection would not help
+    if ((v.seguidas || 0) >= (this.lentoSeguidas || LENTO_SEGUIDAS)) {
+      if (agora - v.ultimaTroca < (this.lentoPausa == null ? LENTO_PAUSA : this.lentoPausa)) return;
+      v.seguidas = 0;
+    }
     if (!sender || typeof sender.reconnect !== 'function') return;
-    v.ultimaTroca = agora; this.reconexoes = (this.reconexoes || 0) + 1;
-    if (this.log) this.log(`Uploads are crawling (${Math.round(taxa / 1024)} KB/s with pieces waiting): reconnecting to Telegram.`);
+    v.ultimaTroca = agora; v.seguidas = (v.seguidas || 0) + 1; this.reconexoes = (this.reconexoes || 0) + 1;
+    if (this.log) this.log(`Uploads are crawling (${Math.round(taxa / 1024)} KB/s with pieces waiting): reconnecting to Telegram${v.seguidas > 1 ? ` (try ${v.seguidas})` : ''}.`);
     try { sender.reconnect(); } catch (e) { if (this.log) this.log('Reconnect failed: ' + (e && e.message || e)); }
   }
 

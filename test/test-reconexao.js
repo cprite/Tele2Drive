@@ -17,7 +17,7 @@ function novo() {
   // 1) crawling connection: slow until reconnect() is called, fast after
   {
     const { tg, linhas } = novo();
-    tg.lentoJanela = 150; tg.lentoPausa = 100000; tg.lentoTaxa = 100 * 1024 * 1024; // the fake "crawl" is 60 ms a piece
+    tg.lentoJanela = 150; tg.lentoPausa = 100000; tg.lentoSeguidas = 1; tg.lentoTaxa = 100 * 1024 * 1024; // the fake "crawl" is 60 ms a piece
     const partes = new Map(); let lento = true, trocas = 0;
     const sender = { reconnect() { trocas++; lento = false; }, async send(req) { await new Promise((r) => setTimeout(r, lento ? 60 : 1)); partes.set(req.filePart, Buffer.from(req.bytes)); return true; } };
     tg.client.getSender = async () => sender;
