@@ -39,7 +39,7 @@ Usage: node cli.js <command> [options]
   service install           Start "run" at boot (systemd user unit on Linux, LaunchAgent on macOS)
   service uninstall         Remove it
   backup-run                Run the restic backups listed in backup.json (in the data folder), one after another
-                            --test-alert only posts a test line to the "alert_webhook" of backup.json
+                            --test-alert only posts a test line to the webhooks of backup.json
   service install-backup    Run "backup-run" every day (--at HH:MM, default 13:00); needs the file restic-password
   service uninstall-backup  Remove the daily backup
 
@@ -345,12 +345,23 @@ async function cmdBackupRun() {
   const hora = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
   const maquina = os.hostname().split('.')[0];
   const arqPendente = path.join(dataDir, 'backup-alerts-pending.txt'), arqMarca = path.join(dataDir, 'backup-running.json');
-  let webhook = null;
-  try { webhook = JSON.parse(fs.readFileSync(path.join(dataDir, 'backup.json'), 'utf8')).alert_webhook || null; } catch {}
+  let webhook = null, diario = null;
+  try { const c = JSON.parse(fs.readFileSync(path.join(dataDir, 'backup.json'), 'utf8')); webhook = c.alert_webhook || null; diario = c.log_webhook || null; } catch {}
+  const inicio = Date.now();
+  // "log_webhook": one line for every run, saved or not (a channel to look at to see that backups still happen)
+  const registrar = async (texto, tentativas = 3) => {
+    if (!diario) return;
+    for (let t = 0; t < tentativas; t++) {
+      if (await avisar(diario, texto)) return;
+      if (t < tentativas - 1) await new Promise((r) => setTimeout(r, Number(process.env.TELE2DRIVE_ALERT_WAIT_MS) || 20000));
+    }
+    console.log(`[${hora()}] the line for the log webhook could not be sent`);
+  };
   // an alert that cannot be sent now (no network) is kept and sent by the next run
   const alerta = async (texto, tentativas = 3) => {
     const linha = `Tele2Drive backup on ${maquina}: ${texto}`;
     console.log(`[${hora()}] ALERT: ${texto}`);
+    if (diario !== webhook) await registrar(`🛑 ${linha}`, tentativas);
     if (!webhook) return;
     for (let t = 0; t < tentativas; t++) {
       if (await avisar(webhook, linha)) return;
@@ -360,9 +371,18 @@ async function cmdBackupRun() {
     console.log(`[${hora()}] the alert could not be sent; kept for the next run`);
   };
   if (opt['test-alert']) {
-    if (!webhook) morrer(`No "alert_webhook" in ${path.join(dataDir, 'backup.json')}.`);
-    const ok = await avisar(webhook, `Tele2Drive backup on ${maquina}: test alert. Failed or interrupted backups are reported here.`);
-    console.log(ok ? 'Test alert sent.' : 'The test alert could NOT be sent (check the webhook address and the network).');
+    if (!webhook && !diario) morrer(`No "alert_webhook" or "log_webhook" in ${path.join(dataDir, 'backup.json')}.`);
+    let ok = true;
+    if (webhook) {
+      const r = await avisar(webhook, `Tele2Drive backup on ${maquina}: test alert. Failed or interrupted backups are reported here.`);
+      console.log(r ? 'Test alert sent.' : 'The test alert could NOT be sent (check the webhook address and the network).');
+      ok = ok && r;
+    }
+    if (diario) {
+      const r = await avisar(diario, `Tele2Drive backup on ${maquina}: test line. Every backup run is reported here, saved or not.`);
+      console.log(r ? 'Test line sent to the log webhook.' : 'The test line could NOT be sent to the log webhook (check the address and the network).');
+      ok = ok && r;
+    }
     process.exit(ok ? 0 : 1);
   }
   const sair = async (code, texto, n) => { if (texto) await alerta(texto, n); try { fs.rmSync(arqMarca, { force: true }); } catch {} process.exit(code); };
@@ -397,7 +417,7 @@ async function cmdBackupRun() {
   const tentativas = Number(process.env.TELE2DRIVE_BACKUP_TRIES) || 3, pausa = Number(process.env.TELE2DRIVE_BACKUP_WAIT_MS) || 60000;
   const base = [path.resolve(__filename), ...(opt.data ? ['--data', dataDir] : []), ...(opt.folder ? ['--folder', String(opt.folder)] : []), 'restic', 'backup'];
   let filho = null, parar = null, acordar = null;
-  const falhas = [];
+  const falhas = [], parciais = [];
   for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, () => { parar = parar || s; try { if (filho) filho.kill(s === 'SIGHUP' ? 'SIGTERM' : s); } catch {} if (acordar) acordar(); });
   for (const j of jobs) {
     const nome = j.paths.join(' ');
@@ -416,6 +436,7 @@ async function cmdBackupRun() {
     if (parar) { console.log(`[${hora()}] stopped`); await sair(130, `stopped by ${parar} while backing up ${nome} (logout, shutdown or a manual stop). This snapshot was not saved.`, 1); }
     console.log(`[${hora()}] ${code === 0 ? 'done' : code === 3 ? 'done, some files could not be read' : 'FAILED'}: ${nome}`);
     if (code !== 0 && code !== 3) falhas.push(`${nome} (restic exit code ${code})`);
+    if (code === 3) parciais.push(nome);
   }
   if (falhas.length) await sair(1, `FAILED after ${tentativas} tries: ${falhas.join('; ')}. Log: ${path.join(dataDir, 'backup.log')}`);
   // retention ("keep" of backup.json), only after a run in which every job was saved
@@ -430,6 +451,8 @@ async function cmdBackupRun() {
     if (code !== 0) await sair(1, `the backups were saved, but retention (forget --prune) failed with restic exit code ${code}. Log: ${path.join(dataDir, 'backup.log')}`);
     console.log(`[${hora()}] retention done`);
   }
+  const min = Math.max(1, Math.round((Date.now() - inicio) / 60000));
+  await registrar(`✅ Tele2Drive backup on ${maquina}: saved ${jobs.map((j) => j.paths.join(' ')).join(', ')} in ${min} min${parciais.length ? ` (some files could not be read in ${parciais.join(', ')})` : ''}${manter.length ? ', retention done' : ''}.`);
   await sair(0);
 }
 
