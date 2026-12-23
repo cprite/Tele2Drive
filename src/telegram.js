@@ -27,6 +27,7 @@ const UP_PARALELO_LIMITADO = 2;
 const LENTO_JANELA = 60 * 1000;          // how long the crawl must last
 const LENTO_TAXA = 300 * 1024;           // bytes/s below which a busy connection counts as crawling
 const LENTO_PAUSA = 10 * 60 * 1000;      // rest this long after LENTO_SEGUIDAS reconnects in a row did not help
+const PECA_PRAZO = 120 * 1000;           // a piece with no answer for this long is given up and sent again
 const LENTO_SEGUIDAS = 5;                // a new connection can crawl too: try this many, one per window, before resting         // ...while Telegram is speed-limiting the account
 const LIMITE_ESQUECE = 10 * 60 * 1000;  // no wait requested for this long = the limit is considered over
 
@@ -239,6 +240,7 @@ class TelegramStorage {
     if (delta > 0 && v.voo === 0) { v.desde = agora; v.bytes = 0; } // idle until now: the window starts here
     v.voo = Math.max(0, v.voo + delta);
     v.bytes += bytes || 0;
+    if (bytes) v.travas = 0;
     const dur = agora - v.desde;
     if (dur < (this.lentoJanela || LENTO_JANELA)) return;
     const taxa = v.bytes / (dur / 1000);
@@ -253,6 +255,31 @@ class TelegramStorage {
     v.ultimaTroca = agora; v.seguidas = (v.seguidas || 0) + 1; this.reconexoes = (this.reconexoes || 0) + 1;
     if (this.log) this.log(`Uploads are crawling (${Math.round(taxa / 1024)} KB/s with pieces waiting): reconnecting to Telegram${v.seguidas > 1 ? ` (try ${v.seguidas})` : ''}.`);
     try { sender.reconnect(); } catch (e) { if (this.log) this.log('Reconnect failed: ' + (e && e.message || e)); }
+  }
+
+  /**
+   * A piece got no answer at all (PECA_PRAZO): the connection is dead, not slow (a laptop that slept, a network
+   * that changed). First ask the library to reconnect; if pieces still get no answer, its reconnect did nothing
+   * (it refuses while an earlier reconnect of that connection never finished), so drop that connection and let
+   * the next piece open a new one.
+   */
+  _pecaTravada(sender) {
+    const agora = Date.now();
+    const v = this._vig || (this._vig = { voo: 0, desde: agora, bytes: 0, ultimaTroca: 0 });
+    if (sender && sender._t2dLargado) return;             // already dropped: this piece was just one of its last
+    if (agora - (v.ultimaTrava || 0) < (this.travaIntervalo || 30 * 1000)) return; // pieces time out in groups: act once
+    v.ultimaTrava = agora; v.travas = (v.travas || 0) + 1; this.reconexoes = (this.reconexoes || 0) + 1;
+    if (v.travas === 1 && sender && typeof sender.reconnect === 'function') {
+      if (this.log) this.log('Uploads get no answer from Telegram: reconnecting.');
+      try { sender.reconnect(); } catch (e) { if (this.log) this.log('Reconnect failed: ' + (e && e.message || e)); }
+      return;
+    }
+    if (this.log) this.log('Uploads still get no answer after reconnecting: opening a new connection to Telegram.');
+    try { const m = this.client._exportedSenderPromises; if (m && typeof m.delete === 'function') m.delete(this.client.session.dcId); } catch {}
+    if (sender) {
+      sender._t2dLargado = true;
+      try { const p = typeof sender.disconnect === 'function' && sender.disconnect(); if (p && p.catch) p.catch(() => {}); } catch {}
+    }
   }
 
   novoEnvio({ nome, tamanho, ref, cifrar, onProgress }) {
@@ -273,15 +300,20 @@ class TelegramStorage {
           try {
             sender = await tg.client.getSender(tg.client.session.dcId);
             tg._vigiarEnvio(1, 0, sender); contando = true;
-            await sender.send(grande
-              ? new Api.upload.SaveBigFilePart({ fileId, filePart: i, fileTotalParts: total, bytes })
-              : new Api.upload.SaveFilePart({ fileId, filePart: i, bytes }));
+            let relogio;
+            await Promise.race([
+              sender.send(grande
+                ? new Api.upload.SaveBigFilePart({ fileId, filePart: i, fileTotalParts: total, bytes })
+                : new Api.upload.SaveFilePart({ fileId, filePart: i, bytes })),
+              new Promise((_, rej) => { relogio = setTimeout(() => rej(Object.assign(new Error('No answer from Telegram for a piece'), { travada: true })), tg.pecaPrazo || PECA_PRAZO); }),
+            ]).finally(() => clearTimeout(relogio));
             contando = false; tg._vigiarEnvio(-1, bytes.length, sender);
             enviado += bytes.length;
             if (onProgress) onProgress(enviado);
             return;
           } catch (e) {
             if (contando) tg._vigiarEnvio(-1, 0, sender);
+            if (e.travada) tg._pecaTravada(sender);
             if (e.seconds) {
               // Telegram's rate limit (FLOOD_WAIT): it used to be silent, which made slow uploads a mystery
               // On upload parts this is FLOOD_PREMIUM_WAIT_X: Telegram caps the upload speed of accounts without

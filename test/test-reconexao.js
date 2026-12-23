@@ -69,6 +69,25 @@ function novo() {
     await envio.escrever(dados); await envio.concluir('x');
     assert.strictEqual(trocas, 0, 'no reconnect while Telegram is explicitly limiting');
   }
+  // dead connection (a laptop that slept): pieces get no answer and reconnect() does nothing -> a new connection
+  for (const pecas of [1, 12]) {
+    const { tg, linhas } = novo();
+    tg.pecaPrazo = 80; tg.travaIntervalo = 40; tg.lentoJanela = 100000;
+    const partes = new Map(); let trocas = 0, largado = 0;
+    const boa = { reconnect() {}, async send(req) { partes.set(req.filePart, Buffer.from(req.bytes)); return true; } };
+    const morta = { reconnect() { trocas++; }, send() { return new Promise(() => {}); }, async disconnect() { largado++; atual = boa; } };
+    let atual = morta;
+    tg.client.getSender = async () => atual;
+    const dados = crypto.randomBytes(pecas === 1 ? 300 : pecas * 512 * 1024 - 5);
+    const envio = tg.novoEnvio({ nome: 'd.bin', tamanho: dados.length });
+    await envio.escrever(dados);
+    const t0 = Date.now();
+    await envio.concluir('x');
+    assert.strictEqual(trocas, 1, 'reconnect tried once');
+    assert.strictEqual(largado, 1, 'dead connection dropped once');
+    assert.ok(Buffer.concat([...Array(pecas).keys()].map((i) => partes.get(i))).equals(dados), 'file intact after a dead connection');
+    assert.strictEqual(linhas.filter((l) => /no answer/.test(l)).length, 2);
+  }
   console.log('OK: crawling connection — detected, replaced once, file intact; no false alarms');
   process.exit(0);
 })().catch((e) => { console.error('FAILED:', e); process.exit(1); });
