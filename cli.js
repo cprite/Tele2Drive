@@ -313,6 +313,38 @@ function lerTrabalhos() {
   return jobs;
 }
 
+/**
+ * Archives of backup.json: a plain tar of some folders, uploaded as one file every N days, the last "keep" kept.
+ *   "archives": [ { "name": "deck", "paths": ["~"], "args": ["--exclude-from", "~/x"], "every_days": 7, "keep": 8, "folder": "deck-tar" } ]
+ * tar runs from / with the paths made relative (so patterns in "args" look like home/me/.cache).
+ */
+function lerArquivos() {
+  let cfg;
+  try { cfg = JSON.parse(fs.readFileSync(path.join(dataDir, 'backup.json'), 'utf8')); } catch { return []; }
+  const casa = (x) => String(x).replace(/^~(?=\/|$)/, os.homedir());
+  return (cfg && Array.isArray(cfg.archives) ? cfg.archives : []).map((a) => ({
+    name: String(a.name || '').replace(/[^A-Za-z0-9._-]/g, ''),
+    paths: (Array.isArray(a.paths) ? a.paths : []).map(casa),
+    args: (Array.isArray(a.args) ? a.args : []).map(casa),
+    dias: Number(a.every_days) > 0 ? Number(a.every_days) : 7,
+    manter: Number.isInteger(Number(a.keep)) && Number(a.keep) > 0 ? Number(a.keep) : 0,
+    pasta: String(a.folder || '').replace(/^\/+|\/+$/g, ''),
+  })).filter((a) => a.name && a.paths.length && a.pasta && !a.pasta.includes('/'));
+}
+
+/** One request to the running drive's local server. */
+function pedirDrive(method, caminho, headers) {
+  const http = require('http');
+  const srv = JSON.parse(fs.readFileSync(arqServidor, 'utf8'));
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: srv.port, method, path: caminho.split('/').map(encodeURIComponent).join('/'), headers: Object.assign({ Authorization: `Bearer ${srv.token}` }, headers || {}) }, (res) => {
+      let t = ''; res.on('data', (d) => { t += d; }); res.on('end', () => resolve({ status: res.statusCode, texto: t }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 /** Post one line to the webhook of backup.json ("alert_webhook": Discord, Slack-compatible {content, text}). Never throws. */
 function avisar(url, texto, prazo = 10000) {
   return new Promise((resolve) => {
@@ -451,8 +483,50 @@ async function cmdBackupRun() {
     if (code !== 0) await sair(1, `the backups were saved, but retention (forget --prune) failed with restic exit code ${code}. Log: ${path.join(dataDir, 'backup.log')}`);
     console.log(`[${hora()}] retention done`);
   }
+  // tar archives ("archives" of backup.json), each only when its last one is old enough
+  const arqEstado = path.join(dataDir, 'backup-archives.json');
+  const feitos = [];
+  for (const a of lerArquivos()) {
+    let estado = {};
+    try { estado = JSON.parse(fs.readFileSync(arqEstado, 'utf8')); } catch {}
+    if (estado[a.name] && Date.now() - Date.parse(estado[a.name]) < a.dias * 86400000 - 6 * 3600000) continue; // 6 h of slack: runs do not start at the same second
+    marcar(`archive ${a.name}`);
+    const zstd = !require('child_process').spawnSync('zstd', ['--version'], { stdio: 'ignore' }).error;
+    const nomeArq = `${a.name}-${new Date().toISOString().slice(0, 10)}.tar.${zstd ? 'zst' : 'gz'}`;
+    console.log(`[${hora()}] archive ${a.pasta}/${nomeArq}`);
+    const tar = spawn('tar', ['-C', '/', '-c', zstd ? '--zstd' : '-z', '-f', '-', ...a.args, ...a.paths.map((x) => x.replace(/^\/+/, '') || '.')], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const envia = spawn(process.execPath, [path.resolve(__filename), ...(opt.data ? ['--data', dataDir] : []), 'put', `/${a.pasta}/${nomeArq}`], { stdio: ['pipe', 'inherit', 'inherit'] });
+    tar.stdout.pipe(envia.stdin);
+    envia.stdin.on('error', () => {});
+    filho = { kill: (s) => { try { tar.kill(s); } catch {} try { envia.kill(s); } catch {} } };
+    const [cTar, cPut] = await Promise.all([tar, envia].map((p) => new Promise((r) => { p.on('error', () => r(127)); p.on('exit', (c) => r(c == null ? 130 : c)); })));
+    filho = null;
+    if (parar) await sair(130, `stopped by ${parar} while uploading the archive ${nomeArq}. The restic backups of this run were saved.`, 1);
+    // tar's exit code 1 is "a file changed while it was read": the archive is complete
+    if ((cTar !== 0 && cTar !== 1) || cPut !== 0) {
+      try { await pedirDrive('DELETE', `/${a.pasta}/${nomeArq}`); } catch {}
+      await sair(1, `the restic backups were saved, but the archive ${nomeArq} failed (tar exit code ${cTar}, upload exit code ${cPut}). Log: ${path.join(dataDir, 'backup.log')}`);
+    }
+    estado[a.name] = new Date().toISOString();
+    try { fs.writeFileSync(arqEstado, JSON.stringify(estado, null, 2)); } catch {}
+    let restam = '';
+    if (a.manter) {
+      try {
+        const r = await pedirDrive('PROPFIND', `/${a.pasta}`, { Depth: '1' });
+        const nomes = [...new Set([...r.texto.matchAll(/<(?:[A-Za-z]+:)?href>([^<]+)</g)].map((m) => decodeURIComponent(m[1]).replace(/\/+$/, '').split('/').pop()))]
+          .filter((n) => n.startsWith(a.name + '-') && /^\d{4}-\d\d-\d\d\.tar\.(zst|gz)$/.test(n.slice(a.name.length + 1))).sort();
+        for (const velho of nomes.slice(0, Math.max(0, nomes.length - a.manter))) {
+          const d = await pedirDrive('DELETE', `/${a.pasta}/${velho}`);
+          console.log(`[${hora()}] old archive ${velho} ${d.status >= 200 && d.status < 300 ? 'removed' : `NOT removed (HTTP ${d.status})`}`);
+        }
+        restam = ` (${Math.min(nomes.length, a.manter)} kept)`;
+      } catch (e) { console.log(`[${hora()}] could not thin out old archives: ${e.message}`); }
+    }
+    console.log(`[${hora()}] archive done: ${nomeArq}${restam}`);
+    feitos.push(`${nomeArq}${restam}`);
+  }
   const min = Math.max(1, Math.round((Date.now() - inicio) / 60000));
-  await registrar(`✅ Tele2Drive backup on ${maquina}: saved ${jobs.map((j) => j.paths.join(' ')).join(', ')} in ${min} min${parciais.length ? ` (some files could not be read in ${parciais.join(', ')})` : ''}${manter.length ? ', retention done' : ''}.`);
+  await registrar(`✅ Tele2Drive backup on ${maquina}: saved ${jobs.map((j) => j.paths.join(' ')).join(', ')} in ${min} min${parciais.length ? ` (some files could not be read in ${parciais.join(', ')})` : ''}${manter.length ? ', retention done' : ''}${feitos.length ? `; archive ${feitos.join(', ')}` : ''}.`);
   await sair(0);
 }
 

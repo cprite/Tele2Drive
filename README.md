@@ -412,6 +412,16 @@ To thin out old snapshots, add `"keep": { "daily": 7, "weekly": 4, "monthly": 12
 `yearly`). After a run in which every job was saved, `restic forget --prune` applies it to each path separately.
 Without `keep`, nothing is ever removed.
 
+For a copy that restores with nothing but `tar`, add `"archives"`: a plain tar of some folders, uploaded as one
+file every `every_days` days after the restic jobs, with only the last `keep` files kept:
+
+    "archives": [ { "name": "deck", "paths": ["~"], "args": ["--anchored", "--exclude-from", "~/tar-excludes"],
+                    "every_days": 7, "keep": 8, "folder": "deck-tar" } ]
+
+tar runs from `/` with the paths made relative, so patterns in `args` look like `home/me/.cache`. The file is
+named `deck-2026-12-26.tar.zst` (`.tar.gz` where zstd is missing). To restore: download it from the drive and
+run `tar --zstd -xf deck-2026-12-26.tar.zst -C /some/folder`.
+
 A job that fails is tried three times, a minute apart. Output goes to `backup.log` in the data folder. A Mac
 that is asleep at the set time runs the backup at the next wake. On macOS the scheduled job runs outside
 Terminal, so `node` itself needs Full Disk Access (System Settings > Privacy & Security), or protected folders
