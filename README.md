@@ -21,6 +21,12 @@
 > translated to English and rebranded. All credit for the original program goes to Xerife Tech.
 > This fork is not affiliated with Xerife Tech or with Telegram.
 
+> [!NOTE]
+> **This repository is a further modified fork of [dimzfrantic/Tele2Drive](https://github.com/dimzfrantic/Tele2Drive)**
+> and is not the original program. The `linux-macos` branch adds Linux and macOS support, a headless
+> command line (`node cli.js`), background services, upload recovery on bad connections, and scheduled
+> restic and tar backups. Credit for the program goes to Xerife Tech and to dimzfrantic for the English fork.
+
 > [!WARNING]
 > **Beta: test it with files you can afford to lose.** The program may still have bugs nobody has
 > found yet. Do not put family photos, personal documents or the only copy of anything in here.
