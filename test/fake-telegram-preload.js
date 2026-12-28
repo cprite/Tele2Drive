@@ -19,7 +19,7 @@ Engine.prototype._newClient = function () {
     qrLogin: async (mostrar) => { await mostrar('tg://login?token=QUFBQUFBQUFBQUFBQUFBQQ', Date.now() + 30000); await new Promise((r) => setTimeout(r, 400)); return {}; },
     preaquecer: () => {}, meusCanais: async () => [], listarConversas: async () => [],
     // like the real client: encrypts when asked (AES-256-CTR) and hands back the IV; stores what "Telegram" would see
-    novoEnvio: (o) => { const cif = o && o.cifrar ? novoCifrador(o.cifrar) : null; const ch = []; return { escrever: async (b) => { ch.push(cif ? cif.cifrar(Buffer.from(b)) : Buffer.from(b)); }, concluir: async () => { const id = n++; const d = Buffer.concat(ch); dados.set(id, d); return cif ? { msgId: id, size: d.length, cx: cif.iv } : { msgId: id, size: d.length }; }, cancelar() {} }; },
+    novoEnvio: (o) => { if (process.env.FAKE_HANG) return { escrever: async () => {}, concluir: () => new Promise(() => {}), cancelar() {}, recebido: 0 }; const cif = o && o.cifrar ? novoCifrador(o.cifrar) : null; const ch = []; return { escrever: async (b) => { ch.push(cif ? cif.cifrar(Buffer.from(b)) : Buffer.from(b)); }, concluir: async () => { const id = n++; const d = Buffer.concat(ch); dados.set(id, d); return cif ? { msgId: id, size: d.length, cx: cif.iv } : { msgId: id, size: d.length }; }, cancelar() {} }; },
     deleteMessages: async (ids) => { for (const id of ids) dados.delete(id); },
     async *readRange(pt, s, e) { const b = dados.get(typeof pt === 'object' ? pt.msgId : pt).subarray(s, e + 1); yield pt && pt.cx ? aplicarCTR(this.chave, pt.cx, s, b) : b; },
   };

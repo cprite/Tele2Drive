@@ -298,13 +298,16 @@ class TelegramStorage {
           if (cancelado) throw new Error('Upload cancelled');
           let sender, contando = false;
           try {
-            sender = await tg.client.getSender(tg.client.session.dcId);
-            tg._vigiarEnvio(1, 0, sender); contando = true;
+            // the clock covers getting the connection too: the library can wait for ever on one that never connects
             let relogio;
             await Promise.race([
-              sender.send(grande
-                ? new Api.upload.SaveBigFilePart({ fileId, filePart: i, fileTotalParts: total, bytes })
-                : new Api.upload.SaveFilePart({ fileId, filePart: i, bytes })),
+              (async () => {
+                sender = await tg.client.getSender(tg.client.session.dcId);
+                tg._vigiarEnvio(1, 0, sender); contando = true;
+                await sender.send(grande
+                  ? new Api.upload.SaveBigFilePart({ fileId, filePart: i, fileTotalParts: total, bytes })
+                  : new Api.upload.SaveFilePart({ fileId, filePart: i, bytes }));
+              })(),
               new Promise((_, rej) => { relogio = setTimeout(() => rej(Object.assign(new Error('No answer from Telegram for a piece'), { travada: true })), tg.pecaPrazo || PECA_PRAZO); }),
             ]).finally(() => clearTimeout(relogio));
             contando = false; tg._vigiarEnvio(-1, bytes.length, sender);
@@ -385,10 +388,15 @@ class TelegramStorage {
         if (!recebido) throw new Error('Empty files are not sent to Telegram');
         const arq = grande ? new Api.InputFileBig({ id: fileId, parts: partes, name: nome }) : new Api.InputFile({ id: fileId, parts: partes, name: nome, md5Checksum: '' });
         const ref2 = ref || null;
-        const msg = await tg.client.sendFile(ref2 ? tg._peerDe(ref2) : tg.peer, {
-          file: arq, caption: (caption || '').slice(0, 1000), forceDocument: true,
-          attributes: [new Api.DocumentAttributeFilename({ fileName: nome })],
-        });
+        // every piece is on Telegram; this last step posts the file. Without a clock a dead connection hangs it for ever
+        let relogio2;
+        const msg = await Promise.race([
+          tg.client.sendFile(ref2 ? tg._peerDe(ref2) : tg.peer, {
+            file: arq, caption: (caption || '').slice(0, 1000), forceDocument: true,
+            attributes: [new Api.DocumentAttributeFilename({ fileName: nome })],
+          }),
+          new Promise((_, rej) => { relogio2 = setTimeout(() => rej(new Error('No answer from Telegram when posting the file')), tg.postarPrazo || 3 * 60 * 1000); }),
+        ]).finally(() => clearTimeout(relogio2));
         tg._msgCache.set((ref2 ? `${ref2.type}${ref2.id || ''}` : 'tdc') + ':' + msg.id, { msg, at: Date.now() });
         return cif ? { msgId: msg.id, size: recebido, cx: cif.iv } : { msgId: msg.id, size: recebido };
       },

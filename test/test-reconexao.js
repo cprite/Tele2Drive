@@ -88,6 +88,31 @@ function novo() {
     assert.ok(Buffer.concat([...Array(pecas).keys()].map((i) => partes.get(i))).equals(dados), 'file intact after a dead connection');
     assert.strictEqual(linhas.filter((l) => /no answer/.test(l)).length, 2);
   }
+  // the library never hands out a connection (it waits for ever on one that cannot connect): the clock covers that too
+  {
+    const { tg, linhas } = novo();
+    tg.pecaPrazo = 80; tg.travaIntervalo = 40; tg.lentoJanela = 100000;
+    const partes = new Map(); let pedidos = 0;
+    const boa = { reconnect() {}, async send(req) { partes.set(req.filePart, Buffer.from(req.bytes)); return true; } };
+    tg.client._exportedSenderPromises = new Map([[tg.client.session.dcId, 'stuck']]);
+    tg.client.getSender = () => { pedidos++; return tg.client._exportedSenderPromises.has(tg.client.session.dcId) ? new Promise(() => {}) : Promise.resolve(boa); };
+    const dados = crypto.randomBytes(300);
+    const envio = tg.novoEnvio({ nome: 'e.bin', tamanho: dados.length });
+    await envio.escrever(dados);
+    await envio.concluir('x');
+    assert.ok(partes.get(0).equals(dados), 'file intact after a connection that never came');
+    assert.ok(pedidos >= 2 && !tg.client._exportedSenderPromises.size, 'stuck connection dropped');
+  }
+  // posting the finished file gets no answer: the upload fails instead of hanging
+  {
+    const { tg } = novo();
+    tg.postarPrazo = 80;
+    tg.client.getSender = async () => ({ reconnect() {}, async send() { return true; } });
+    tg.client.sendFile = () => new Promise(() => {});
+    const envio = tg.novoEnvio({ nome: 'f.bin', tamanho: 10 });
+    await envio.escrever(crypto.randomBytes(10));
+    await assert.rejects(envio.concluir('x'), /posting the file/);
+  }
   console.log('OK: crawling connection — detected, replaced once, file intact; no false alarms');
   process.exit(0);
 })().catch((e) => { console.error('FAILED:', e); process.exit(1); });

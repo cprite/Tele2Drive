@@ -234,6 +234,23 @@ async function cmdRun() {
   process.on('SIGTERM', () => sair(0, 'Stopping: unmounting...'));
   process.on('SIGHUP', () => sair(0, 'Terminal closed: unmounting...'));
 
+  // an upload that makes no progress at all for 15 minutes while connected: nothing inside has recovered it, and a
+  // restart always does. Leave with an error so the service manager (systemd, launchd) starts the drive again.
+  const parados = new Map(), PARADO = Number(process.env.TELE2DRIVE_STALL_MS) || 15 * 60 * 1000;
+  const vigia = setInterval(() => {
+    const agora = Date.now(), vistos = new Set();
+    if (!engine.server || !['conectado', 'montado'].includes(engine.status)) { parados.clear(); return; }
+    for (const [k, a] of engine.server.active) {
+      if (a.type !== 'enviando') continue;
+      vistos.add(k);
+      const p = parados.get(k);
+      if (!p || p.done !== a.done) { parados.set(k, { done: a.done, desde: agora }); continue; }
+      if (agora - p.desde >= PARADO) return sair(1, `The upload of ${a.name} has made no progress for ${Math.round(PARADO / 60000)} minutes: restarting the drive.`);
+    }
+    for (const k of parados.keys()) if (!vistos.has(k)) parados.delete(k);
+  }, Math.min(60000, PARADO / 3));
+  vigia.unref();
+
   // rclone died or the drive was unmounted from outside: leave, so the service manager starts us again
   const antes = engine.mounter.onUnexpectedExit;
   engine.mounter.onUnexpectedExit = (c) => { if (antes) antes(c); sair(1, 'The drive went away: exiting.'); };

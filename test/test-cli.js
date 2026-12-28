@@ -234,6 +234,22 @@ const cli = (dir, ...args) => { const r = spawnSync(process.execPath, [CLI, ...a
   x.q.kill('SIGTERM'); assert.strictEqual(await x.f, 0);
   console.log('OK: encryption is an account setting (locked computers cannot upload in clear; unlocked ones encrypt)');
 
+  // an upload that makes no progress at all: the drive leaves with an error, so the service manager restarts it
+  {
+    let saida2 = '';
+    const q = spawn(process.execPath, ['-r', FAKE, CLI, 'run', '--no-mount', '--data', d3], { stdio: ['ignore', 'pipe', 'pipe'], env: Object.assign({}, process.env, { FAKE_HANG: 'travado', TELE2DRIVE_STALL_MS: '3000' }) });
+    q.stdout.on('data', (d) => { saida2 += d; }); q.stderr.on('data', (d) => { saida2 += d; });
+    const f = new Promise((res) => q.on('exit', (code) => res(code)));
+    for (let i = 0; i < 80 && !fs.existsSync(path.join(d3, 'server.json')); i++) await sleep(250);
+    const up = spawn(process.execPath, [CLI, 'put', 'Fluxo/travado.bin', '--data', d3], { stdio: ['pipe', 'ignore', 'ignore'] });
+    up.stdin.end(Buffer.alloc(5000, 7));
+    const code = await Promise.race([f, sleep(30000).then(() => 'still running')]);
+    try { up.kill(); q.kill('SIGKILL'); } catch {}
+    assert.strictEqual(code, 1, 'a stalled upload must end the drive with an error:\n' + saida2);
+    assert.ok(/no progress for/.test(saida2), saida2);
+    console.log('OK: a stalled upload restarts the drive');
+  }
+
   fs.rmSync(base, { recursive: true, force: true });
   console.log('\nALL TESTS PASSED');
 })().then(() => process.exit(0), (e) => { console.error('FAILED:', e); process.exit(1); });
