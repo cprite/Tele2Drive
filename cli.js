@@ -251,6 +251,25 @@ async function cmdRun() {
   }, Math.min(60000, PARADO / 3));
   vigia.unref();
 
+  // the connection to Telegram can go silent without an error (seen on a laptop and on a server that never sleeps):
+  // requests then wait for ever. Ask Telegram something small now and then; three questions in a row without any
+  // answer while "connected" and the drive leaves, so the service manager starts a fresh one.
+  const PULSO = Number(process.env.TELE2DRIVE_PULSE_MS) || 2 * 60 * 1000;
+  let mudos = 0, perguntando = false;
+  const pulso = setInterval(async () => {
+    if (perguntando || saindo || !engine.tg || !['conectado', 'montado'].includes(engine.status) || engine._semRede) { if (!perguntando) mudos = 0; return; }
+    perguntando = true;
+    let relogio;
+    const respondeu = await Promise.race([
+      Promise.resolve().then(() => engine.tg.sessaoValida()).then(() => true, () => true), // an error is an answer too
+      new Promise((r) => { relogio = setTimeout(() => r(false), Math.min(30000, PULSO / 2)); }),
+    ]);
+    clearTimeout(relogio); perguntando = false;
+    mudos = respondeu ? 0 : mudos + 1;
+    if (mudos >= 3) sair(1, `Telegram has not answered for ${Math.round((3 * PULSO) / 60000)} minutes although the drive is connected: restarting the drive.`);
+  }, PULSO);
+  pulso.unref();
+
   // rclone died or the drive was unmounted from outside: leave, so the service manager starts us again
   const antes = engine.mounter.onUnexpectedExit;
   engine.mounter.onUnexpectedExit = (c) => { if (antes) antes(c); sair(1, 'The drive went away: exiting.'); };

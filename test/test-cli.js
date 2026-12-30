@@ -250,6 +250,18 @@ const cli = (dir, ...args) => { const r = spawnSync(process.execPath, [CLI, ...a
     console.log('OK: a stalled upload restarts the drive');
   }
 
+  // Telegram stops answering without an error: the drive leaves with an error too
+  {
+    let saida3 = '';
+    const q = spawn(process.execPath, ['-r', FAKE, CLI, 'run', '--no-mount', '--data', d3], { stdio: ['ignore', 'pipe', 'pipe'], env: Object.assign({}, process.env, { FAKE_SILENT: '1', TELE2DRIVE_PULSE_MS: '1000' }) });
+    q.stdout.on('data', (d) => { saida3 += d; }); q.stderr.on('data', (d) => { saida3 += d; });
+    const code = await Promise.race([new Promise((res) => q.on('exit', (c) => res(c))), sleep(40000).then(() => 'still running')]);
+    try { q.kill('SIGKILL'); } catch {}
+    assert.strictEqual(code, 1, 'a silent Telegram must end the drive with an error:\n' + saida3);
+    assert.ok(/has not answered/.test(saida3), saida3);
+    console.log('OK: a silent connection restarts the drive');
+  }
+
   fs.rmSync(base, { recursive: true, force: true });
   console.log('\nALL TESTS PASSED');
 })().then(() => process.exit(0), (e) => { console.error('FAILED:', e); process.exit(1); });

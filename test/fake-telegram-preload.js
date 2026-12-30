@@ -8,7 +8,7 @@ Engine.prototype._newClient = function () {
   const dados = new Map(); let n = 1;
   const base = {
     previas: null, chave: null, peer: { fake: true },
-    connect: async () => {}, disconnect: () => {}, sessaoValida: async () => true,
+    connect: async () => {}, disconnect: () => {}, sessaoValida: () => (process.env.FAKE_SILENT && base._perguntas++ > 0 ? new Promise(() => {}) : Promise.resolve(true)), _perguntas: 0,
     sessionString: () => 'SESSAO-FALSA', me: async () => ({ name: 'Fake User', phone: '000' }),
     ensureChannel: async () => ({ id: '1', hash: '1', title: 'Tele2Drive', created: true }),
     findLatestIndex: async () => null, backupIndex: async () => ({ msgId: n++ }),
